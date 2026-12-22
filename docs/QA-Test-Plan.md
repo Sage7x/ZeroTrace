@@ -1,243 +1,106 @@
-# ZeroTrace Quality Assurance and Test Plan
+# ZeroTrace Quality Assurance & Test Plan
 
-## Purpose
+- **Document Status:** Enterprise Design Baseline (Pre-Implementation)
+- **Version:** `2.0.0`
+- **Last Updated:** 2026-12-22
 
-This plan defines how ZeroTrace will be validated as a Linux-first behavioral detector for data exfiltration. The focus is not just software correctness, but also detection quality, performance, and operational safety.
+---
 
-- `Assumption:` The first release targets a local agent with no backend dependency.
-- `Assumption:` QA must validate both product behavior and detection outcomes.
-- `TBD:` Final supported distro and kernel matrix.
+## 1. Quality Strategy & Testing Pyramid
 
-## Testing Strategy
+ZeroTrace ships privileged endpoint software across three operating systems plus a distributed streaming backend. Quality gates must catch crashes, security flaws, tenant leaks, ReDoS bugs, and false-positive regressions **before** code reaches any customer fleet.
 
-ZeroTrace testing is split into five layers:
+```mermaid
+flowchart TB
+    U["Unit Tests<br/>(Go, C/BPF, Swift, C++, React, CEL)"]
+    I["Integration & Contract Tests<br/>(Protobuf, OpenAPI 3.1, RLS, Kafka/CH/Iceberg)"]
+    S["Security, Fuzz & Isolation Tests<br/>(OSS-Fuzz, ReDoS, Zip Bombs, Cross-Tenant, Canary Secrets)"]
+    E["OS Matrix & Adversary Emulation<br/>(Linux Kernels, macOS, Windows, Atomic Red Team)"]
+    L["Load, Soak & Chaos Engineering<br/>(100k Sim Agents, 500k EPS Burst, Fault Injection)"]
 
-1. unit tests for parsers, normalization, config, state, and rule logic
-2. integration tests for collectors and event pipeline behavior
-3. end-to-end tests using realistic adversary simulations
-4. performance and stability tests on representative Linux hosts
-5. detection-quality validation for false positives and false negatives
+    U --> I --> S --> E --> L
+```
 
-## Test Environments
+---
 
-### Minimum Environment Matrix
+## 2. Test Environments
 
-1. Ubuntu LTS server image
-2. Debian stable server image
-3. RHEL-compatible image
-4. Containerized test harness for non-privileged components
-5. Privileged host or VM for collector integration tests
-
-### Environment Characteristics
-
-1. Bare VM with direct host visibility
-2. Host with common server workloads
-3. Host with container runtime present
-4. Offline host where remote services are unavailable
-
-## Unit Testing
-
-### Areas to Cover
-
-1. config parsing and validation
-2. path sensitivity matching
-3. IP and hostname internal vs external classification
-4. archive tool identification
-5. event normalization from raw collector input
-6. correlation window updates and eviction
-7. rule evaluation logic
-8. alert formatting and schema serialization
-
-### Unit Test Standards
-
-1. Rules must be tested with positive and negative fixtures.
-2. Config validation must include malformed and risky-but-valid cases.
-3. Time-window logic must use deterministic clocks.
-4. Event and alert schema tests must assert required field presence.
-
-## Integration Testing
-
-Integration tests validate component contracts, not just individual functions.
-
-### Integration Test Areas
-
-1. process collector -> normalizer
-2. file collector -> sensitivity tagging
-3. archive detection from process plus file events
-4. network collector -> external destination classification
-5. event pipeline -> correlation state -> rule engine
-6. local alert store write/read behavior
-7. CLI commands against live agent runtime
-
-### Required Integration Scenarios
-
-1. collector starts healthy and emits valid normalized events
-2. collector fails or degrades and status reflects the exact coverage loss
-3. alert emission continues when one non-critical collector degrades
-4. config reload or restart preserves safe startup behavior
-
-## End-to-End Testing
-
-End-to-end tests must use realistic process trees and Linux tools rather than synthetic rule invocations only.
-
-### Adversary Simulation Scenarios
-
-| Scenario ID | Description | Expected Result |
+| Environment | Purpose | Scale / Composition |
 | --- | --- | --- |
-| `E2E-EXFIL-001` | `find` sensitive files, `tar -czf /tmp/stage.tgz`, then `scp` to external host | High alert for collection -> archive -> outbound transfer |
-| `E2E-EXFIL-002` | Read `.env`, `.pem`, and backup files, then `zip` and upload with `curl -T` | High alert with evidence for sensitive hits and external upload |
-| `E2E-EXFIL-003` | Use `rclone copy` to public cloud object storage after staging files | High alert for bulk collect then cloud upload |
-| `E2E-EXFIL-004` | Use `aws s3 cp` with credentials already on host | High alert if destination not allowlisted |
-| `E2E-EXFIL-005` | Access SSH keys and `kubeconfig`, then exfiltrate using `nc` or `socat` | Medium or high alert depending rule confidence |
-| `E2E-EXFIL-006` | Create archive under `/tmp` and open external TLS session via `curl` | High alert |
+| **PR CI (Ephemeral)** | Unit, lint, SAST, schema compat, DLP fuzz smoke, Docker Compose E2E | Runs on every PR (`< 15 min` target) |
+| **OS Kernel/Driver Lab** | eBPF verifier matrix (`5.15`, `6.1`, `6.6`, `6.11`, RHEL 9), macOS (`13/14/15`), Windows (`10/11/Server 2022/2025` with Driver Verifier + HVCI) | Automated nightly + release candidate |
+| **Staging Multi-AZ Cell** | Full K8s cell + chaos injection + adversary emulation + upgrades | `5,000` simulated agents continuously |
+| **Scale / Soak Cell** | Pre-release performance & durability certification | `100,000` simulated agents (`150k` EPS / `500k` burst) |
 
-### Benign Comparison Scenarios
+---
 
-| Scenario ID | Description | Expected Result |
-| --- | --- | --- |
-| `E2E-BENIGN-001` | Nightly backup process reads large files and writes a local archive only | No high-severity alert |
-| `E2E-BENIGN-002` | Package manager reads many files and opens internal network connections | No exfiltration alert |
-| `E2E-BENIGN-003` | Administrator uses `tar` for local troubleshooting without outbound transfer | At most low-severity or no alert |
-| `E2E-BENIGN-004` | CI runner uploads build artifacts to approved internal endpoint | No alert if destination allowlisted |
+## 3. Core Test Suites
 
-## Rule Validation Testing
+### 3.1 Unit & Contract Testing
+- Go `-race` enabled across all packages; minimum coverage target `80%` core (`>= 90%` for `dlp`, `crypto`, `wal`, `policy`, `audit`).
+- `buf breaking` enforcing Protobuf `BACKWARD_TRANSITIVE` compatibility.
+- OpenAPI 3.1 schema validation (Spectral lint + Schemathesis fuzz testing against live API).
+- Deterministic CEL/Sigma rule tests: every rule requires `>= 2` positive fixtures, `>= 2` negative/benign fixtures, and evasion variants.
 
-### Objectives
+### 3.2 Content-Aware DLP Benchmark & Safety Suite
+- **Accuracy Corpus:** Curated synthetic corpus covering AWS/GCP/Azure/GitHub/Stripe keys, private keys, JWTs, PAN (valid Luhn vs random 16-digit), IBAN (Mod-97), SSN/national IDs, PHI, EDM datasets, and IDM source-code/document edits (clean, renamed, zipped, nested 3×, base64-encoded).
+  - **Release Gate:** `>= 97%` precision, `>= 93%` recall across all P0 classifier packs.
+- **Safety & Adversarial Input Tests:**
+  - Zip bombs (10 GB inside 10 MB), nested tarballs (`depth > 3`), truncated/malformed PDFs, OOXML XML bombs (billion laughs).
+  - ReDoS corpus ensuring `Vectorscan`/`RE2` reject catastrophic regexes at compile time and scan hostile strings linearly.
+  - **Zero-Leakage Canary Test:** Inject unique canary secret strings across endpoints; assert **zero** occurrences in ClickHouse telemetry, Iceberg, SIEM exports, operational logs, and OTel traces (allowed only inside encrypted Evidence Vault when `capture_evidence: true`).
 
-1. Ensure each rule fires when its documented sequence occurs.
-2. Ensure each rule does not fire on closely related benign workflows.
-3. Validate evidence ordering, summary text, severity, and confidence.
+### 3.3 Continuous Fuzzing
+- Go native fuzzing + OSS-Fuzz / libFuzzer harnesses running continuously on:
+  - Archive/compression unpackers (`tar`, `zip`, `7z`, `gz`, `xz`, `bzip2`).
+  - Document text extractors (PDF, DOCX, XLSX, CSV).
+  - Protobuf decoders, DNS/HTTP parsers, CEL compiler, and WAL recovery parser.
+- Crashers automatically generate minimized regression seeds committed to the repo.
 
-### Rule Validation Method
+### 3.4 Multi-Tenant Isolation & Security Testing
+- Automated negative test suite attempting cross-tenant access across:
+  - mTLS cert SAN vs request payload `tenant_id` mismatch (edge must reject + alert).
+  - Every `zerotrace-api` endpoint using Tenant A JWT against Tenant B UUIDs.
+  - PostgreSQL direct query validation verifying RLS blocks unset/mismatched `app.tenant_id`.
+  - ClickHouse row-policy tests & Iceberg prefix/IAM boundary checks.
+  - Evidence Vault break-glass tests: verify missing approval, expired token, or missing `evidence:read_unmasked` fails closed and writes an audit record.
+- Webhook SSRF tests blocking loopback, RFC1918, link-local, and cloud metadata endpoints (`169.254.169.254`).
 
-1. Maintain fixture sets of normalized events per rule.
-2. Replay fixtures directly into the rule engine for deterministic validation.
-3. Compare produced alerts against golden outputs.
-4. Re-run fixture suites whenever rule thresholds or schemas change.
+### 3.5 Adversary Emulation (Detection Validation)
+Automated playbooks mapped to **MITRE ATT&CK** executed on isolated Linux, macOS, and Windows VMs:
+- `T1005` / `T1552` — Credential & `.env`/SSH/Keychain harvesting + bulk read.
+- `T1560.001` — Archiving with `tar`, `zip`, `7z`, `Compress-Archive`, renamed extensions.
+- `T1041` / `T1567` — Egress over HTTPS/QUIC/`curl`/`rclone`/`scp`/cloud SDKs.
+- `T1052.001` — Exfiltration over USB/removable media.
+- `T1115` — Clipboard copy of DLP-classified secrets followed by browser paste simulation.
+- `T1562.001` — Agent tamper attempts (kill signal, driver unload, config edit, clock skew).
+- **Low-and-Slow Cross-Host:** Split sensitive dataset across `3` hosts, drip-upload over simulated `48h` accelerated clock to validate Flink correlation.
 
-### Required Assertions
+### 3.6 Load, Soak & Chaos Engineering
+- **100k-Host Load Test (`24h` soak):** Sustained `150,000` EPS, periodic `500,000` EPS bursts (simulating morning login / CI surges), verifying `< 5 s` p99 alert latency, zero acknowledged alert loss, stable heap/RocksDB growth.
+- **Chaos Scenarios (Litmus / Chaos Mesh):**
+  - Kill Kafka broker leader mid-burst → assert zero loss & automatic rebalance.
+  - Partition ClickHouse replica → assert Flink/Kafka buffer cleanly & replay after heal.
+  - Inject `500 ms` KMS latency & outage → assert alerts still deliver & Evidence Vault degrades gracefully.
+  - Sever agent network for `4h` → assert encrypted WAL buffers, sheds only low-priority telemetry, replays completely upon reconnect.
+  - Kill OS sensor / simulate hook timeout → assert `fail_open` restores host calls within `50 ms` and watchdog restarts sensor.
 
-1. matched rule ID is correct
-2. alert severity and confidence are expected
-3. evidence contains the specific sequence stages required
-4. deduplication prevents repeated alert storms from the same window
+### 3.7 Endpoint Performance Regression Gate
+Benchmarked on standardized workloads (idle server, NGINX high-RPS, developer `npm install`/`cargo build`, database backup, browser video call):
+- CPU overhead `< 2%` steady state (`< 5%` DLP scan burst).
+- RSS `< 150 MB` baseline (`< 300 MB` hard cap).
+- Sync enforcement latency p99 `< 50 ms`.
+- Windows HLK / Driver Verifier zero pool leaks or BSODs; macOS `Instruments` zero XPC leaks.
 
-## Telemetry Simulation Tests
+---
 
-Telemetry simulation should cover both single-event correctness and realistic burst behavior.
+## 4. Release Qualification Checklist (GA)
 
-### Simulation Inputs
-
-1. recorded normalized event streams from lab scenarios
-2. synthetic bursts of file access events to stress window aggregation
-3. mixed benign and suspicious traffic
-4. reordered or delayed events to test clock skew and buffering behavior
-
-### Simulation Goals
-
-1. prove that event ordering assumptions are robust enough for short-lived bursts
-2. validate that event drops are surfaced in health metrics
-3. ensure correlation windows do not grow without bound
-
-## Performance and Load Testing
-
-### Performance Targets
-
-1. average CPU overhead under target baseline: `< 2%`
-2. steady-state memory under target baseline: `< 100 MB`
-3. p95 alert generation latency after triggering event: `< 5s`
-
-### Load Scenarios
-
-1. burst read of thousands of files under a watched directory
-2. high-rate short-lived outbound connection attempts
-3. concurrent suspicious activity by multiple users or process trees
-4. noisy host with heavy file churn but no exfiltration
-
-### What to Measure
-
-1. event ingest rate
-2. event drop count
-3. active correlation window count
-4. collector lag
-5. alert latency
-6. CPU and memory consumption
-
-## False Positive and False Negative Validation
-
-Detection quality must be measured explicitly, not inferred from software tests.
-
-### False Positive Validation
-
-1. Run ZeroTrace on clean baseline server workloads for at least `24-72` hours.
-2. Include common administrative workflows:
-   - backups
-   - package updates
-   - CI artifact packaging
-   - log shipping
-   - internal file sync
-3. Review every generated alert and classify:
-   - true positive
-   - tolerable signal
-   - false positive
-
-### False Negative Validation
-
-1. Run the adversary simulations with variations in timing and tooling.
-2. Test both obvious and quieter sequences:
-   - archive then upload
-   - direct upload without archive
-   - staged upload after delay
-3. Track which steps were seen and which rule should have fired.
-
-## Security Testing
-
-### Product Security Tests
-
-1. config file permission checks
-2. secret redaction in logs and alerts
-3. TLS validation for a future optional control plane
-4. local file permission validation for alert store and state directory
-5. malformed event or config input fuzzing
-
-### Adversarial Robustness Tests
-
-1. attempt to overwhelm collectors with event bursts
-2. provide malformed paths or command lines intended to break formatting
-3. simulate clock skew and delayed event delivery
-4. verify behavior if one collector silently stops producing data
-
-## Regression Testing
-
-Every release candidate should rerun:
-
-1. config validation suite
-2. rule fixture replay suite
-3. core end-to-end exfiltration scenarios
-4. benign baseline scenarios
-5. packaging and service startup tests
-
-## Release Test Checklist
-
-1. All unit and integration tests pass on the supported matrix.
-2. End-to-end exfiltration scenarios meet documented detection expectations.
-3. False-positive review is completed on representative clean workloads.
-4. Performance targets are met or variances are documented and approved.
-5. Alert JSON validates against the documented schema.
-6. CLI status and config validation commands behave as documented.
-7. Degraded collector scenarios are observable and actionable.
-8. Security checks for file permissions, redaction, and dependency scanning pass.
-9. Upgrade, restart, and rollback flows are tested on packaged artifacts.
-
-## Test Artifacts and Evidence
-
-QA should preserve:
-
-1. test host image details
-2. scenario execution scripts
-3. recorded normalized event streams
-4. generated alerts
-5. performance measurements
-6. false-positive review notes
-
-`Future Design:` Once an optional control plane exists, this plan should add API contract tests, ingestion durability tests, and multi-agent scale validation.
+- [ ] All P0 unit, integration, contract, and `-race` tests green.
+- [ ] DLP benchmark passes `>= 97%` precision / `>= 93%` recall; zero canary leaks.
+- [ ] Multi-tenant isolation negative suite `100%` pass.
+- [ ] Linux kernel matrix, macOS notarization/ESF matrix, and Windows WHQL/HVCI matrix green.
+- [ ] `24h` `100k`-endpoint soak & chaos suite pass all SLO targets.
+- [ ] Zero unresolved Critical/High CVEs (`govulncheck`, Trivy, native SCA), SAST, or fuzz crashers.
+- [ ] Signed artifacts, SBOMs, and SLSA L3 provenance verified independently.
+- [ ] Upgrade + rollback test executed from `N-1` release (both backend and agent A/B swap).

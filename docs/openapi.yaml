@@ -1,192 +1,772 @@
 openapi: 3.1.0
 info:
-  title: ZeroTrace API
-  version: 0.1.0
-  summary: Future-facing API for an optional self-hosted ZeroTrace control plane
-  description: >
-    ZeroTrace is an open-source Linux-first endpoint telemetry and behavioral detection project.
-    This API is intentionally future-facing: the MVP operates in local-only mode,
-    but these endpoints define the planned self-hosted control-plane contract for agent
-    registration, config delivery, alert ingestion, telemetry ingestion, and rule retrieval.
+  title: ZeroTrace Enterprise Control Plane API
+  version: 2.0.0
+  summary: Multi-platform DLP, exfiltration detection, fleet orchestration, and Evidence Vault API
+  description: |
+    Authoritative OpenAPI 3.1 contract for the ZeroTrace Control Plane (`zerotrace-api`).
+
+    **Conventions**
+    - All responses use TLS 1.3 and JSON (`application/json`).
+    - Errors follow **RFC 9457 Problem Details** (`application/problem+json`).
+    - List endpoints use opaque **cursor pagination** (`cursor`, `limit`, `next_cursor`).
+    - Mutating POST operations accept `Idempotency-Key` headers.
+    - Policy/rule updates support optimistic concurrency via `ETag` / `If-Match`.
+    - Tenant identity is derived strictly from the verified JWT/mTLS principal, never trusted from request payloads.
+  contact:
+    name: ZeroTrace Maintainers
+    url: https://github.com/Sage7x/ZeroTrace
+  license:
+    name: Apache 2.0
+    url: https://www.apache.org/licenses/LICENSE-2.0.html
+
 servers:
-  - url: https://api.zerotrace.example.com
-    description: Example self-hosted deployment
-  - url: https://staging-api.zerotrace.example.com
-    description: Example staging deployment
+  - url: https://api.zerotrace.example.com/api/v1
+    description: Production regional SaaS cell
+  - url: https://zerotrace.internal/api/v1
+    description: Self-hosted enterprise Kubernetes deployment
+
 tags:
   - name: Health
+    description: Liveness, readiness, and platform status
   - name: Agents
-  - name: Config
-  - name: Alerts
-  - name: Telemetry
+    description: Endpoint enrollment, inventory, health, isolation, and revocation
+  - name: Fleet
+    description: Ring-based staged rollouts for binaries, drivers, and policy bundles
+  - name: DLP
+    description: DLP classifiers, policies, live dry-run testing, and EDM/IDM datasets
   - name: Rules
+    description: Signed CEL/Sigma rule bundles and Iceberg historical backtesting
+  - name: Incidents
+    description: Correlated cross-host alerts, incidents, and triage workflows
+  - name: Evidence
+    description: Dual-control Evidence Vault break-glass access and Legal Holds
+  - name: Exports
+    description: SIEM, SOAR, ITSM, and signed webhook integrations
+  - name: Audit
+    description: Immutable hash-chained audit logs and GDPR erasure workflows
+  - name: Identity
+    description: RBAC roles, SSO status, and SCIM 2.0 provisioning
+
 security:
   - bearerAuth: []
+
 paths:
-  /v1/health:
+  /healthz:
     get:
       tags: [Health]
-      summary: Health check
-      description: Returns backend health for readiness and liveness probes.
+      summary: Liveness probe
       security: []
-      operationId: getHealth
       responses:
-        '200':
-          description: Service is healthy
+        "200":
+          description: Service is alive
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/HealthResponse'
-        default:
-          $ref: '#/components/responses/Error'
-  /v1/status:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [ok] }
+
+  /readyz:
     get:
       tags: [Health]
-      summary: Service status summary
-      description: Returns service build, dependency, and ingestion status.
-      operationId: getStatus
+      summary: Readiness probe with dependency summary
+      security: []
       responses:
-        '200':
-          description: Current service status
+        "200":
+          description: Service is ready
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ServiceStatus'
-        default:
-          $ref: '#/components/responses/Error'
-  /v1/agents/register:
+                type: object
+                required: [status, dependencies]
+                properties:
+                  status: { type: string, enum: [ready, degraded] }
+                  dependencies:
+                    type: object
+                    additionalProperties:
+                      type: string
+                      enum: [ok, degraded, down]
+        "503":
+          $ref: "#/components/responses/Problem"
+
+  /agents/enroll:
     post:
       tags: [Agents]
-      summary: Register a new agent
-      description: >
-        Registers a Linux host and returns an agent identity plus its assigned configuration.
-        Intended for a future optional control plane that can be self-hosted.
-      operationId: registerAgent
-      security:
-        - enrollmentToken: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/AgentRegistrationRequest'
-      responses:
-        '201':
-          description: Agent registered
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AgentRegistrationResponse'
-        default:
-          $ref: '#/components/responses/Error'
-  /v1/agents/{agentId}/heartbeat:
-    post:
-      tags: [Agents]
-      summary: Submit an agent heartbeat
-      description: Updates last-seen time, collector health, and lightweight runtime status.
-      operationId: postAgentHeartbeat
+      summary: Enroll a new endpoint agent using a single-use token and CSR
+      security: []
       parameters:
-        - $ref: '#/components/parameters/AgentId'
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AgentHeartbeatRequest'
+              $ref: "#/components/schemas/AgentEnrollRequest"
       responses:
-        '202':
-          description: Heartbeat accepted
+        "201":
+          description: Agent enrolled and short-lived SPIFFE leaf certificate issued
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/AcceptedResponse'
-        default:
-          $ref: '#/components/responses/Error'
-  /v1/agents/{agentId}/config:
+                $ref: "#/components/schemas/AgentEnrollResponse"
+        "400": { $ref: "#/components/responses/Problem" }
+        "401": { $ref: "#/components/responses/Problem" }
+        "429": { $ref: "#/components/responses/Problem" }
+
+  /agents:
     get:
-      tags: [Config]
-      summary: Retrieve effective config for an agent
-      description: Returns the configuration bundle currently assigned to the agent.
-      operationId: getAgentConfig
+      tags: [Agents]
+      summary: List enrolled endpoint agents across Linux, macOS, and Windows
       parameters:
-        - $ref: '#/components/parameters/AgentId'
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - name: os
+          in: query
+          schema: { type: string, enum: [linux, macos, windows] }
+        - name: ring
+          in: query
+          schema: { type: string, enum: [canary, pilot, ga] }
+        - name: health
+          in: query
+          schema: { type: string, enum: [healthy, degraded, offline, isolated] }
+        - name: search
+          in: query
+          schema: { type: string, maxLength: 128 }
       responses:
-        '200':
-          description: Effective agent configuration
+        "200":
+          description: Paginated list of agents
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Config'
-        default:
-          $ref: '#/components/responses/Error'
-  /v1/alerts:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Agent" }
+                  next_cursor: { type: ["string", "null"] }
+        "401": { $ref: "#/components/responses/Problem" }
+        "403": { $ref: "#/components/responses/Problem" }
+
+  /agents/{agentId}:
+    get:
+      tags: [Agents]
+      summary: Get detailed agent status, sensor health, and active bundle
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+      responses:
+        "200":
+          description: Agent details
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Agent" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /agents/{agentId}/isolate:
     post:
-      tags: [Alerts]
-      summary: Ingest agent alerts
-      description: Accepts one or more behavioral alerts emitted by ZeroTrace agents.
-      operationId: ingestAlerts
+      tags: [Agents]
+      summary: Network-isolate an endpoint (keeping ZeroTrace control channel alive)
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/AlertIngestRequest'
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 5, maxLength: 500 }
+                ticket_id: { type: string, maxLength: 64 }
       responses:
-        '202':
-          description: Alerts accepted
+        "202":
+          description: Containment command queued for delivery
           content:
             application/json:
-              schema:
-                $ref: '#/components/schemas/IngestResponse'
-        default:
-          $ref: '#/components/responses/Error'
-  /v1/telemetry/events:
+              schema: { $ref: "#/components/schemas/FleetAction" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "404": { $ref: "#/components/responses/Problem" }
+
+  /agents/{agentId}/unisolate:
     post:
-      tags: [Telemetry]
-      summary: Ingest endpoint telemetry events
-      description: >
-        Optional endpoint for shipping normalized events to a self-hosted control plane.
-        The local-only MVP does not require this path.
-      operationId: ingestEvents
+      tags: [Agents]
+      summary: Remove network isolation from an endpoint
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+        - $ref: "#/components/parameters/IdempotencyKey"
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/EventIngestRequest'
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 5, maxLength: 500 }
       responses:
-        '202':
-          description: Events accepted
+        "202":
+          description: Release command queued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FleetAction" }
+
+  /agents/{agentId}/revoke:
+    post:
+      tags: [Agents]
+      summary: Revoke an agent's mTLS certificate serial immediately
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 5, maxLength: 500 }
+      responses:
+        "200":
+          description: Certificate revoked and added to CRL
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/IngestResponse'
-        default:
-          $ref: '#/components/responses/Error'
-  /v1/rules:
+                type: object
+                required: [agent_id, revoked_serial, revoked_at]
+                properties:
+                  agent_id: { type: string }
+                  revoked_serial: { type: string }
+                  revoked_at: { type: string, format: date-time }
+
+  /agents/{agentId}/uninstall-token:
+    post:
+      tags: [Agents]
+      summary: Issue a time-bound authenticated uninstall token (dual-control on protected groups)
+      parameters:
+        - $ref: "#/components/parameters/AgentId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 5, maxLength: 500 }
+                ttl_seconds: { type: integer, minimum: 300, maximum: 86400, default: 3600 }
+      responses:
+        "201":
+          description: Uninstall token issued or pending dual-control approval
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, expires_at]
+                properties:
+                  status: { type: string, enum: [issued, pending_approval] }
+                  token: { type: ["string", "null"] }
+                  approval_id: { type: ["string", "null"] }
+                  expires_at: { type: string, format: date-time }
+
+  /fleet/rollouts:
+    get:
+      tags: [Fleet]
+      summary: List staged ring rollouts for binaries, drivers, and policy bundles
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: List of rollouts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Rollout" }
+                  next_cursor: { type: ["string", "null"] }
+    post:
+      tags: [Fleet]
+      summary: Create a ring-based rollout
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RolloutCreateRequest" }
+      responses:
+        "201":
+          description: Rollout created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Rollout" }
+        "400": { $ref: "#/components/responses/Problem" }
+
+  /fleet/rollouts/{rolloutId}/rollback:
+    post:
+      tags: [Fleet]
+      summary: Immediately pause and roll back a rollout to the previous signed version
+      parameters:
+        - name: rolloutId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string }
+      responses:
+        "202":
+          description: Rollback initiated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Rollout" }
+
+  /dlp/policies:
+    get:
+      tags: [DLP]
+      summary: List content-aware DLP policies
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: List of DLP policies
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/DLPPolicy" }
+                  next_cursor: { type: ["string", "null"] }
+    post:
+      tags: [DLP]
+      summary: Create a new DLP policy
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DLPPolicyInput" }
+      responses:
+        "201":
+          description: DLP policy created
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DLPPolicy" }
+        "422": { $ref: "#/components/responses/Problem" }
+
+  /dlp/policies/{policyId}:
+    put:
+      tags: [DLP]
+      summary: Update a DLP policy with optimistic concurrency
+      parameters:
+        - name: policyId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DLPPolicyInput" }
+      responses:
+        "200":
+          description: Updated DLP policy
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DLPPolicy" }
+        "409": { $ref: "#/components/responses/Problem" }
+        "412": { $ref: "#/components/responses/Problem" }
+
+  /dlp/policies/test:
+    post:
+      tags: [DLP]
+      summary: Dry-run a DLP policy against synthetic sample content (never persisted)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [policy, sample_text]
+              properties:
+                policy: { $ref: "#/components/schemas/DLPPolicyInput" }
+                sample_text: { type: string, maxLength: 65536 }
+      responses:
+        "200":
+          description: Masked dry-run match report
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [matched, findings, engine, scan_duration_ms]
+                properties:
+                  matched: { type: boolean }
+                  engine: { type: string, enum: [vectorscan, re2] }
+                  scan_duration_ms: { type: number }
+                  findings:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        classifier_id: { type: string }
+                        count: { type: integer }
+                        confidence: { type: number }
+                        masked_preview: { type: string }
+
+  /dlp/datasets:
+    get:
+      tags: [DLP]
+      summary: List EDM/IDM cryptographic fingerprint datasets
+      responses:
+        "200":
+          description: List of datasets
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/FingerprintDataset" }
+    post:
+      tags: [DLP]
+      summary: Register a compiled EDM/IDM fingerprint digest bundle (no raw records)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, kind, sha256, record_count]
+              properties:
+                name: { type: string }
+                kind: { type: string, enum: [edm, idm] }
+                sha256: { type: string, pattern: "^[a-f0-9]{64}$" }
+                record_count: { type: integer, minimum: 1 }
+                expires_at: { type: string, format: date-time }
+      responses:
+        "201":
+          description: Dataset metadata registered with short-lived upload URL
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dataset, upload_url]
+                properties:
+                  dataset: { $ref: "#/components/schemas/FingerprintDataset" }
+                  upload_url: { type: string, format: uri }
+
+  /rules/bundles:
     get:
       tags: [Rules]
-      summary: List detection rules
-      description: Returns rules applicable to the requesting agent or management client.
-      operationId: listRules
-      parameters:
-        - in: query
-          name: platform
-          schema:
-            type: string
-            example: linux
-        - in: query
-          name: enabled
-          schema:
-            type: boolean
-        - in: query
-          name: minVersion
-          schema:
-            type: string
-            example: 0.1.0
+      summary: List signed versioned CEL/Sigma detection bundles
       responses:
-        '200':
-          description: Rule list
+        "200":
+          description: List of bundles
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/RuleBundle" }
+
+  /rules/backtests:
+    post:
+      tags: [Rules]
+      summary: Run a rule backtest against Apache Iceberg historical partitions
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rule_id, start_time, end_time]
+              properties:
+                rule_id: { type: string }
+                start_time: { type: string, format: date-time }
+                end_time: { type: string, format: date-time }
+      responses:
+        "202":
+          description: Backtest job queued
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [job_id, status]
+                properties:
+                  job_id: { type: string }
+                  status: { type: string, enum: [queued, running, completed, failed] }
+
+  /incidents:
+    get:
+      tags: [Incidents]
+      summary: Query correlated cross-host incidents
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - name: severity
+          in: query
+          schema: { type: string, enum: [low, medium, high, critical] }
+        - name: status
+          in: query
+          schema: { type: string, enum: [new, investigating, contained, resolved, false_positive] }
+      responses:
+        "200":
+          description: Paginated incidents
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Incident" }
+                  next_cursor: { type: ["string", "null"] }
+
+  /incidents/{incidentId}:
+    get:
+      tags: [Incidents]
+      summary: Get incident details with correlated OCSF alert summaries
+      parameters:
+        - name: incidentId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Incident details
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Incident" }
+        "404": { $ref: "#/components/responses/Problem" }
+    patch:
+      tags: [Incidents]
+      summary: Update incident status, assignee, or disposition
+      parameters:
+        - name: incidentId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                status: { type: string, enum: [new, investigating, contained, resolved, false_positive] }
+                disposition: { type: string, enum: [true_positive, false_positive, benign_expected] }
+                assignee_id: { type: string }
+                note: { type: string, maxLength: 2000 }
+      responses:
+        "200":
+          description: Updated incident
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Incident" }
+
+  /evidence/requests:
+    post:
+      tags: [Evidence]
+      summary: Request dual-control break-glass access to unmasked Evidence Vault snippet
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [evidence_ref, ticket_id, justification]
+              properties:
+                evidence_ref: { type: string }
+                ticket_id: { type: string }
+                justification: { type: string, minLength: 10, maxLength: 1000 }
+                ttl_seconds: { type: integer, minimum: 300, maximum: 900, default: 900 }
+      responses:
+        "201":
+          description: Break-glass request created (pending independent approver)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvidenceAccessRequest" }
+        "403": { $ref: "#/components/responses/Problem" }
+
+  /evidence/requests/{requestId}/approve:
+    post:
+      tags: [Evidence]
+      summary: Approve a pending break-glass request (requester cannot self-approve)
+      parameters:
+        - name: requestId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Approved; returns short-lived single-view access token
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EvidenceAccessRequest" }
+        "403": { $ref: "#/components/responses/Problem" }
+        "409": { $ref: "#/components/responses/Problem" }
+
+  /evidence/legal-holds:
+    post:
+      tags: [Evidence]
+      summary: Place an Evidence Vault object or incident under Legal Hold
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [evidence_ref, matter_id, reason]
+              properties:
+                evidence_ref: { type: string }
+                matter_id: { type: string }
+                reason: { type: string }
+      responses:
+        "201":
+          description: Legal hold active
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hold_id, evidence_ref, status]
+                properties:
+                  hold_id: { type: string }
+                  evidence_ref: { type: string }
+                  status: { type: string, enum: [active] }
+
+  /exports:
+    get:
+      tags: [Exports]
+      summary: List configured SIEM / SOAR / webhook export destinations
+      responses:
+        "200":
+          description: Export destinations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/ExportDestination" }
+    post:
+      tags: [Exports]
+      summary: Create an export integration (Splunk HEC, Sentinel, Syslog TLS, Webhook)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ExportDestinationInput" }
+      responses:
+        "201":
+          description: Export destination created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ExportDestination" }
+        "400": { $ref: "#/components/responses/Problem" }
+
+  /audit/events:
+    get:
+      tags: [Audit]
+      summary: Query immutable hash-chained audit logs
+      parameters:
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - name: action
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Audit events
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/AuditEvent" }
+                  next_cursor: { type: ["string", "null"] }
+
+  /audit/erasure-requests:
+    post:
+      tags: [Audit]
+      summary: Initiate a GDPR/CCPA subject erasure & crypto-shredding workflow
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [subject_identifier, ticket_id]
+              properties:
+                subject_identifier: { type: string }
+                ticket_id: { type: string }
+      responses:
+        "202":
+          description: Erasure job queued (respects active Legal Holds)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [erasure_id, status]
+                properties:
+                  erasure_id: { type: string }
+                  status: { type: string, enum: [queued, processing, completed, blocked_by_legal_hold] }
+
+  /identity/roles:
+    get:
+      tags: [Identity]
+      summary: List RBAC roles and ABAC scope definitions
+      responses:
+        "200":
+          description: Roles list
           content:
             application/json:
               schema:
@@ -196,754 +776,263 @@ paths:
                   items:
                     type: array
                     items:
-                      $ref: '#/components/schemas/Rule'
-        default:
-          $ref: '#/components/responses/Error'
-  /v1/rules/{ruleId}:
-    get:
-      tags: [Rules]
-      summary: Retrieve a single rule
-      operationId: getRule
-      parameters:
-        - $ref: '#/components/parameters/RuleId'
-      responses:
-        '200':
-          description: Rule detail
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Rule'
-        default:
-          $ref: '#/components/responses/Error'
+                      type: object
+                      required: [role_id, name, permissions]
+                      properties:
+                        role_id: { type: string }
+                        name: { type: string }
+                        permissions:
+                          type: array
+                          items: { type: string }
+
 components:
   securitySchemes:
     bearerAuth:
       type: http
       scheme: bearer
       bearerFormat: JWT
-    enrollmentToken:
-      type: apiKey
-      in: header
-      name: X-ZeroTrace-Enrollment-Token
+      description: Short-lived OIDC/SAML-issued access token carrying tenant and RBAC/ABAC claims.
+
   parameters:
     AgentId:
-      in: path
       name: agentId
-      required: true
-      schema:
-        type: string
-      description: ZeroTrace agent ID
-    RuleId:
       in: path
-      name: ruleId
       required: true
-      schema:
-        type: string
-      description: ZeroTrace rule ID
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 500, default: 50 }
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      schema: { type: string, minLength: 8, maxLength: 128 }
+
   responses:
-    Error:
-      description: Error response
+    Problem:
+      description: RFC 9457 Problem Details error
       content:
-        application/json:
+        application/problem+json:
           schema:
-            $ref: '#/components/schemas/ErrorResponse'
+            type: object
+            required: [type, title, status]
+            properties:
+              type: { type: string, format: uri }
+              title: { type: string }
+              status: { type: integer }
+              detail: { type: string }
+              instance: { type: string }
+              trace_id: { type: string }
+
   schemas:
-    HealthResponse:
+    AgentEnrollRequest:
       type: object
-      required: [status, service, time]
+      required: [enrollment_token, csr_pem, os, arch, hostname, agent_version]
       properties:
-        status:
-          type: string
-          enum: [ok]
-        service:
-          type: string
-          example: zerotrace-api
-        time:
-          type: string
-          format: date-time
-    ServiceStatus:
+        enrollment_token: { type: string }
+        csr_pem: { type: string }
+        os: { type: string, enum: [linux, macos, windows] }
+        os_version: { type: string }
+        arch: { type: string, enum: [amd64, arm64] }
+        hostname: { type: string }
+        agent_version: { type: string }
+        hardware_attestation: { type: string }
+
+    AgentEnrollResponse:
       type: object
-      required: [status, version, uptimeSeconds, dependencies]
+      required: [agent_id, spiffe_id, certificate_pem, ca_chain_pem, expires_at, ingest_endpoints]
       properties:
-        status:
-          type: string
-          enum: [ok, degraded, failed]
-        version:
-          type: string
-          example: 0.1.0
-        uptimeSeconds:
-          type: integer
-          minimum: 0
-        dependencies:
+        agent_id: { type: string }
+        spiffe_id: { type: string }
+        certificate_pem: { type: string }
+        ca_chain_pem: { type: string }
+        expires_at: { type: string, format: date-time }
+        ingest_endpoints:
           type: array
-          items:
-            $ref: '#/components/schemas/DependencyStatus'
-        ingestion:
-          type: object
-          properties:
-            alertsPerMinute:
-              type: integer
-              minimum: 0
-            eventsPerMinute:
-              type: integer
-              minimum: 0
-            queueDepth:
-              type: integer
-              minimum: 0
-    DependencyStatus:
-      type: object
-      required: [name, status]
-      properties:
-        name:
-          type: string
-        status:
-          type: string
-          enum: [ok, degraded, failed]
-        detail:
-          type: string
-    AcceptedResponse:
-      type: object
-      required: [accepted, receivedAt]
-      properties:
-        accepted:
-          type: boolean
-          const: true
-        receivedAt:
-          type: string
-          format: date-time
-    IngestResponse:
-      type: object
-      required: [acceptedCount, rejectedCount, receivedAt]
-      properties:
-        acceptedCount:
-          type: integer
-          minimum: 0
-        rejectedCount:
-          type: integer
-          minimum: 0
-        receivedAt:
-          type: string
-          format: date-time
-        errors:
-          type: array
-          items:
-            $ref: '#/components/schemas/ErrorDetail'
-    AgentRegistrationRequest:
-      type: object
-      required:
-        - hostname
-        - platform
-        - architecture
-        - agentVersion
-        - kernelVersion
-        - capabilities
-      properties:
-        hostname:
-          type: string
-          example: web-01
-        platform:
-          type: string
-          enum: [linux]
-        architecture:
-          type: string
-          example: amd64
-        agentVersion:
-          type: string
-          example: 0.1.0
-        kernelVersion:
-          type: string
-          example: 6.6.12
-        mode:
-          type: string
-          enum: [local, managed]
-          default: managed
-        capabilities:
-          type: array
-          items:
-            type: string
-          example: [process, file, archive, network]
-        labels:
-          type: object
-          additionalProperties:
-            type: string
-    AgentRegistrationResponse:
-      type: object
-      required: [agent, token, config]
-      properties:
-        agent:
-          $ref: '#/components/schemas/Agent'
-        token:
-          type: string
-          description: Control-plane bearer token for future API calls
-        config:
-          $ref: '#/components/schemas/Config'
-    AgentHeartbeatRequest:
-      type: object
-      required: [time, status, collectors]
-      properties:
-        time:
-          type: string
-          format: date-time
-        status:
-          type: string
-          enum: [healthy, degraded, failed]
-        collectors:
-          type: array
-          items:
-            $ref: '#/components/schemas/CollectorHealth'
-        activeCorrelationWindows:
-          type: integer
-          minimum: 0
-        eventRatePerMinute:
-          type: integer
-          minimum: 0
-        configVersion:
-          type: string
+          items: { type: string }
+
     Agent:
       type: object
-      required:
-        - agentId
-        - hostname
-        - platform
-        - architecture
-        - agentVersion
-        - mode
-        - status
-        - capabilities
+      required: [agent_id, hostname, os, arch, version, ring, health, last_seen_at]
       properties:
-        agentId:
-          type: string
-          example: agt_01JZT60TF8KQ7R4ABXMT6X7A88
-        hostname:
-          type: string
-          example: web-01
-        platform:
-          type: string
-          enum: [linux]
-        architecture:
-          type: string
-          example: amd64
-        kernelVersion:
-          type: string
-        agentVersion:
-          type: string
-        mode:
-          type: string
-          enum: [local, managed]
-        status:
-          type: string
-          enum: [healthy, degraded, failed, offline]
-        capabilities:
-          type: array
-          items:
-            type: string
-        lastSeenAt:
-          type: string
-          format: date-time
-        labels:
-          type: object
-          additionalProperties:
-            type: string
-    CollectorHealth:
-      type: object
-      required: [name, status]
-      properties:
-        name:
-          type: string
-          enum: [process, file, archive, network]
-        status:
-          type: string
-          enum: [healthy, degraded, failed]
-        detail:
-          type: string
-    Config:
-      type: object
-      required:
-        - configId
-        - version
-        - mode
-        - collectors
-        - detection
-        - output
-        - privacy
-      properties:
-        configId:
-          type: string
-          example: cfg_2026_03_09_01
-        version:
-          type: integer
-          minimum: 1
-        mode:
-          type: string
-          enum: [local, managed]
+        agent_id: { type: string }
+        hostname: { type: string }
+        os: { type: string, enum: [linux, macos, windows] }
+        os_version: { type: string }
+        arch: { type: string, enum: [amd64, arm64] }
+        version: { type: string }
+        ring: { type: string, enum: [canary, pilot, ga] }
+        health: { type: string, enum: [healthy, degraded, offline, isolated] }
+        bundle_seq: { type: integer }
+        wal_usage_ratio: { type: number, minimum: 0, maximum: 1 }
         collectors:
-          $ref: '#/components/schemas/CollectorsConfig'
-        detection:
-          $ref: '#/components/schemas/DetectionConfig'
-        output:
-          $ref: '#/components/schemas/OutputConfig'
-        privacy:
-          $ref: '#/components/schemas/PrivacyConfig'
-        server:
-          $ref: '#/components/schemas/ServerConfig'
-        updatedAt:
-          type: string
-          format: date-time
-    CollectorsConfig:
-      type: object
-      required: [process, file, archive, network]
-      properties:
-        process:
-          $ref: '#/components/schemas/CollectorConfig'
-        file:
-          allOf:
-            - $ref: '#/components/schemas/CollectorConfig'
-            - type: object
-              properties:
-                sensitivePaths:
-                  type: array
-                  items:
-                    type: string
-                excludePaths:
-                  type: array
-                  items:
-                    type: string
-        archive:
-          allOf:
-            - $ref: '#/components/schemas/CollectorConfig'
-            - type: object
-              properties:
-                tools:
-                  type: array
-                  items:
-                    type: string
-        network:
-          allOf:
-            - $ref: '#/components/schemas/CollectorConfig'
-            - type: object
-              properties:
-                classifyPrivateAsInternal:
-                  type: boolean
-    CollectorConfig:
-      type: object
-      required: [enabled, backend]
-      properties:
-        enabled:
-          type: boolean
-        backend:
-          type: string
-          description: Collector backend selection
-          example: auto
-    DetectionConfig:
-      type: object
-      required: [correlationWindowSeconds, dedupeWindowSeconds]
-      properties:
-        correlationWindowSeconds:
-          type: integer
-          minimum: 1
-          example: 900
-        dedupeWindowSeconds:
-          type: integer
-          minimum: 1
-          example: 1800
-        defaultSensitivePatterns:
-          type: array
-          items:
-            type: string
-        allowlistedDestinations:
-          type: array
-          items:
-            type: string
-        ruleBundleVersion:
-          type: string
-    OutputConfig:
-      type: object
-      properties:
-        alertStdout:
-          type: boolean
-        alertFile:
-          type: string
-        logFormat:
-          type: string
-          enum: [text, json]
-    PrivacyConfig:
-      type: object
-      required: [captureCommandLine, remoteExportEnabled, pathRedactionMode]
-      properties:
-        captureCommandLine:
-          type: string
-          enum: [none, redacted, full]
-        remoteExportEnabled:
-          type: boolean
-        pathRedactionMode:
-          type: string
-          enum: [none, partial, full]
-    ServerConfig:
-      type: object
-      properties:
-        enabled:
-          type: boolean
-        url:
-          type: string
-          format: uri
-        heartbeatIntervalSeconds:
-          type: integer
-          minimum: 1
-    Rule:
-      type: object
-      required:
-        - ruleId
-        - version
-        - name
-        - description
-        - severity
-        - enabled
-        - platforms
-        - lookbackSeconds
-        - sequence
-      properties:
-        ruleId:
-          type: string
-          example: linux.exfil.sequence.archive_then_egress
-        version:
-          type: integer
-          minimum: 1
-        name:
-          type: string
-        description:
-          type: string
-        severity:
-          type: string
-          enum: [low, medium, high, critical]
-        confidence:
-          type: string
-          enum: [low, medium, high]
-        enabled:
-          type: boolean
-        platforms:
-          type: array
-          items:
-            type: string
-            enum: [linux]
-        lookbackSeconds:
-          type: integer
-          minimum: 1
-        sequence:
-          type: array
-          items:
-            $ref: '#/components/schemas/RuleCondition'
-        thresholds:
-          type: object
-          additionalProperties:
-            oneOf:
-              - type: integer
-              - type: number
-              - type: string
-        tags:
-          type: array
-          items:
-            type: string
-        mitreAttack:
-          type: array
-          items:
-            type: string
-    RuleCondition:
-      type: object
-      required: [eventType]
-      properties:
-        eventType:
-          type: string
-          enum:
-            - process.exec
-            - file.open
-            - file.read
-            - file.enumerate
-            - archive.create
-            - network.connect
-        minCount:
-          type: integer
-          minimum: 1
-        withinSeconds:
-          type: integer
-          minimum: 1
-        filters:
-          type: object
-          additionalProperties: true
-    AlertIngestRequest:
-      type: object
-      required: [agentId, alerts]
-      properties:
-        agentId:
-          type: string
-        alerts:
-          type: array
-          minItems: 1
-          items:
-            $ref: '#/components/schemas/Alert'
-    EventIngestRequest:
-      type: object
-      required: [agentId, events]
-      properties:
-        agentId:
-          type: string
-        events:
-          type: array
-          minItems: 1
-          items:
-            $ref: '#/components/schemas/Event'
-    Alert:
-      type: object
-      required:
-        - alertId
-        - schemaVersion
-        - ruleId
-        - severity
-        - confidence
-        - title
-        - summary
-        - firstSeenAt
-        - lastSeenAt
-        - host
-        - primaryActor
-        - evidence
-        - status
-      properties:
-        alertId:
-          type: string
-        schemaVersion:
-          type: string
-          example: v1
-        ruleId:
-          type: string
-        severity:
-          type: string
-          enum: [low, medium, high, critical]
-        confidence:
-          type: string
-          enum: [low, medium, high]
-        title:
-          type: string
-        summary:
-          type: string
-        firstSeenAt:
-          type: string
-          format: date-time
-        lastSeenAt:
-          type: string
-          format: date-time
-        host:
-          $ref: '#/components/schemas/HostRef'
-        primaryActor:
-          $ref: '#/components/schemas/ProcessRef'
-        evidence:
-          type: array
-          items:
-            $ref: '#/components/schemas/AlertEvidence'
-        recommendedActions:
-          type: array
-          items:
-            type: string
-        mitreAttack:
-          type: array
-          items:
-            type: string
-        status:
-          type: string
-          enum: [open, acknowledged, closed]
-        tags:
-          type: array
-          items:
-            type: string
-    AlertEvidence:
-      type: object
-      required: [eventType, occurredAt, detail]
-      properties:
-        eventType:
-          type: string
-        occurredAt:
-          type: string
-          format: date-time
-        detail:
-          type: string
-        eventId:
-          type: string
-    Event:
-      type: object
-      required:
-        - eventId
-        - schemaVersion
-        - eventType
-        - occurredAt
-        - host
-        - actor
-        - collector
-      properties:
-        eventId:
-          type: string
-        schemaVersion:
-          type: string
-          example: v1
-        eventType:
-          type: string
-          enum:
-            - process.exec
-            - file.open
-            - file.read
-            - file.enumerate
-            - archive.create
-            - network.connect
-        occurredAt:
-          type: string
-          format: date-time
-        host:
-          $ref: '#/components/schemas/HostRef'
-        actor:
-          $ref: '#/components/schemas/ProcessRef'
-        user:
-          $ref: '#/components/schemas/UserRef'
-        file:
-          $ref: '#/components/schemas/FileContext'
-        network:
-          $ref: '#/components/schemas/NetworkContext'
-        archive:
-          $ref: '#/components/schemas/ArchiveContext'
-        labels:
           type: object
           additionalProperties:
             type: string
-        collector:
-          $ref: '#/components/schemas/CollectorSource'
-    HostRef:
+            enum: [healthy, degraded, failed, disabled]
+        last_seen_at: { type: string, format: date-time }
+
+    FleetAction:
       type: object
-      required: [hostId, hostname]
+      required: [action_id, agent_id, type, status, created_at]
       properties:
-        hostId:
-          type: string
-        hostname:
-          type: string
-        os:
-          type: string
-        kernelVersion:
-          type: string
-        containerContext:
-          type: string
-    UserRef:
+        action_id: { type: string }
+        agent_id: { type: string }
+        type: { type: string, enum: [isolate, unisolate, diag_collect, force_sync] }
+        status: { type: string, enum: [queued, delivered, succeeded, failed, expired] }
+        created_at: { type: string, format: date-time }
+
+    RolloutCreateRequest:
       type: object
+      required: [artifact_type, target_version]
       properties:
-        uid:
-          type: integer
-          minimum: 0
-        gid:
-          type: integer
-          minimum: 0
-        username:
-          type: string
-    ProcessRef:
+        artifact_type: { type: string, enum: [agent_binary, rule_bundle, dlp_pack, edm_dataset] }
+        target_version: { type: string }
+        canary_soak_hours: { type: integer, minimum: 1, default: 24 }
+        pilot_soak_hours: { type: integer, minimum: 1, default: 48 }
+        auto_rollback: { type: boolean, default: true }
+
+    Rollout:
       type: object
-      required: [pid, processName]
+      required: [rollout_id, artifact_type, target_version, stage, status, created_at]
       properties:
-        pid:
-          type: integer
-          minimum: 1
-        ppid:
-          type: integer
-          minimum: 0
-        processName:
-          type: string
-        executablePath:
-          type: string
-        commandLine:
-          type: string
-        uid:
-          type: integer
-          minimum: 0
-        username:
-          type: string
-        processTreeId:
-          type: string
-    FileContext:
+        rollout_id: { type: string }
+        artifact_type: { type: string, enum: [agent_binary, rule_bundle, dlp_pack, edm_dataset] }
+        target_version: { type: string }
+        stage: { type: string, enum: [canary, pilot, ga] }
+        status: { type: string, enum: [running, paused, completed, rolled_back, failed] }
+        error_rate: { type: number }
+        created_at: { type: string, format: date-time }
+
+    DLPPolicyInput:
       type: object
+      required: [name, enabled, mode, channels, classifiers]
       properties:
-        path:
-          type: string
-          description: Full path if not redacted
-        pathHash:
-          type: string
-          description: Stable hash when path redaction is enabled
-        operation:
-          type: string
-          enum: [open, read, enumerate, create]
-        sensitivityLabel:
-          type: string
-          example: secret
-        sizeBytes:
-          type: integer
-          minimum: 0
-    NetworkContext:
-      type: object
-      properties:
-        direction:
-          type: string
-          enum: [outbound]
-        destinationIp:
-          type: string
-        destinationPort:
-          type: integer
-          minimum: 1
-          maximum: 65535
-        destinationHostname:
-          type: string
-        protocol:
-          type: string
-          enum: [tcp, udp]
-        external:
-          type: boolean
-        bytesSent:
-          type: integer
-          minimum: 0
-    ArchiveContext:
-      type: object
-      properties:
-        path:
-          type: string
-        format:
-          type: string
-          example: tar.gz
-        tool:
-          type: string
-          example: tar
-        sizeBytes:
-          type: integer
-          minimum: 0
-    CollectorSource:
-      type: object
-      required: [name, backend]
-      properties:
-        name:
-          type: string
-          enum: [process, file, archive, network]
-        backend:
-          type: string
-          example: auto
-    ErrorResponse:
-      type: object
-      required: [code, message, requestId]
-      properties:
-        code:
-          type: string
-          example: invalid_config
-        message:
-          type: string
-        requestId:
-          type: string
-        details:
+        name: { type: string, minLength: 3, maxLength: 120 }
+        description: { type: string, maxLength: 1000 }
+        enabled: { type: boolean }
+        mode: { type: string, enum: [monitor, warn, block] }
+        capture_evidence: { type: boolean, default: false }
+        channels:
           type: array
-          items:
-            $ref: '#/components/schemas/ErrorDetail'
-    ErrorDetail:
+          minItems: 1
+          items: { type: string, enum: [file, archive, clipboard, usb, http_egress, tls_egress] }
+        classifiers:
+          type: array
+          minItems: 1
+          items: { type: string }
+        cel_condition: { type: string, maxLength: 4096 }
+        exclude_paths:
+          type: array
+          items: { type: string }
+        target_groups:
+          type: array
+          items: { type: string }
+
+    DLPPolicy:
+      allOf:
+        - $ref: "#/components/schemas/DLPPolicyInput"
+        - type: object
+          required: [policy_id, version, updated_at]
+          properties:
+            policy_id: { type: string }
+            version: { type: integer }
+            updated_at: { type: string, format: date-time }
+
+    FingerprintDataset:
       type: object
+      required: [dataset_id, name, kind, sha256, record_count, status]
       properties:
-        field:
-          type: string
-        reason:
-          type: string
+        dataset_id: { type: string }
+        name: { type: string }
+        kind: { type: string, enum: [edm, idm] }
+        sha256: { type: string }
+        record_count: { type: integer }
+        status: { type: string, enum: [uploading, active, expired] }
+        expires_at: { type: ["string", "null"], format: date-time }
+
+    RuleBundle:
+      type: object
+      required: [bundle_seq, version, signature_alg, signed_at, rule_count]
+      properties:
+        bundle_seq: { type: integer }
+        version: { type: string }
+        signature_alg: { type: string, enum: [ed25519, sigstore_cosign] }
+        rule_count: { type: integer }
+        signed_at: { type: string, format: date-time }
+
+    Incident:
+      type: object
+      required: [incident_id, title, severity, risk_score, status, first_seen_at, last_seen_at, alert_count]
+      properties:
+        incident_id: { type: string }
+        title: { type: string }
+        severity: { type: string, enum: [low, medium, high, critical] }
+        risk_score: { type: integer, minimum: 0, maximum: 100 }
+        status: { type: string, enum: [new, investigating, contained, resolved, false_positive] }
+        disposition: { type: ["string", "null"], enum: [true_positive, false_positive, benign_expected, null] }
+        alert_count: { type: integer }
+        affected_agents:
+          type: array
+          items: { type: string }
+        mitre_techniques:
+          type: array
+          items: { type: string }
+        evidence_refs:
+          type: array
+          items: { type: string }
+        first_seen_at: { type: string, format: date-time }
+        last_seen_at: { type: string, format: date-time }
+
+    EvidenceAccessRequest:
+      type: object
+      required: [request_id, evidence_ref, status, requester_id, expires_at]
+      properties:
+        request_id: { type: string }
+        evidence_ref: { type: string }
+        status: { type: string, enum: [pending_approval, approved, denied, expired] }
+        requester_id: { type: string }
+        approver_id: { type: ["string", "null"] }
+        ticket_id: { type: string }
+        access_url: { type: ["string", "null"], format: uri }
+        expires_at: { type: string, format: date-time }
+
+    ExportDestinationInput:
+      type: object
+      required: [name, type, endpoint_url, streams]
+      properties:
+        name: { type: string }
+        type: { type: string, enum: [splunk_hec, sentinel, syslog_tls, webhook_hmac, otlp] }
+        endpoint_url: { type: string, format: uri }
+        streams:
+          type: array
+          items: { type: string, enum: [alerts, incidents, dlp_findings, audit] }
+        format: { type: string, enum: [ocsf_json, cef, rfc5424], default: ocsf_json }
+        enabled: { type: boolean, default: true }
+
+    ExportDestination:
+      allOf:
+        - $ref: "#/components/schemas/ExportDestinationInput"
+        - type: object
+          required: [export_id, status]
+          properties:
+            export_id: { type: string }
+            status: { type: string, enum: [healthy, degraded, circuit_open, disabled] }
+
+    AuditEvent:
+      type: object
+      required: [audit_id, occurred_at, actor_id, action, resource, hash, prev_hash]
+      properties:
+        audit_id: { type: string }
+        occurred_at: { type: string, format: date-time }
+        actor_id: { type: string }
+        action: { type: string }
+        resource: { type: string }
+        outcome: { type: string, enum: [allow, deny, error] }
+        hash: { type: string }
+        prev_hash: { type: string }

@@ -1,227 +1,95 @@
-# ZeroTrace Observability and Monitoring Plan
+# ZeroTrace Observability, Telemetry & SLO Specification
 
-## Purpose
+- **Document Status:** Enterprise Design Baseline (Pre-Implementation)
+- **Version:** `2.0.0`
+- **Last Updated:** 2026-12-22
 
-ZeroTrace must be observable as both a product and a detection system. This means monitoring not only whether the software is alive, but also whether it is collecting enough telemetry and producing credible detection outcomes.
+---
 
-## Monitoring Boundaries
+## 1. Strict Telemetry Separation Principle
 
-ZeroTrace has two different data planes that must remain conceptually separate:
+ZeroTrace maintains an absolute boundary between **platform observability** and **customer security/DLP telemetry**:
 
-1. product telemetry: metrics and logs about ZeroTrace itself
-2. monitored-host telemetry: security events collected from monitored systems
+| Stream | Contents | Storage / Destination | Sensitive Data Allowed? |
+| --- | --- | --- | --- |
+| **Platform Observability** | Service CPU/RAM, latencies, Kafka lag, queue depth, collector health, DLP scan duration, error codes | OpenTelemetry → Prometheus/Mimir, Loki, Tempo, Grafana | **Never** (zero filenames, cmdlines, paths, emails, tokens, or payloads) |
+| **Security & DLP Telemetry** | Normalized OCSF endpoint events, tokenized DLP findings, alerts, incidents | Kafka → Flink → ClickHouse / Iceberg / SIEM | Tokenized/masked only |
+| **Evidence Vault** | Policy-scoped raw DLP match snippets | Isolated encrypted bucket (KMS CMK) | Yes (envelope-encrypted, dual-control gated) |
 
-They serve different purposes and must not be mixed casually.
+CI runs automated canary-secret tests asserting that injected fake PANs/AWS keys/SSNs **never** appear in platform logs, metrics labels, or distributed traces.
 
-```mermaid
-flowchart LR
-    A[Monitored host signals] --> B[Normalized security events]
-    B --> C[Correlation and rules]
-    C --> D[Alerts]
+---
 
-    E[Agent health and runtime data] --> F[Product metrics and logs]
+## 2. OpenTelemetry-Native Stack
 
-    D --> G[Security operations consumers]
-    F --> H[Engineering and operations consumers]
-```
+- **Metrics:** OpenTelemetry SDK → **Prometheus / Grafana Mimir** (high-cardinality label guardrails: never use `agent_id`, `user_id`, or `file_path` as Prometheus labels).
+- **Logs:** Structured JSON (`zerotrace.log.v1`) → **Grafana Loki / OpenSearch** with `trace_id`, `span_id`, `service`, `tenant_hash`, `version`, `component`, `error_code`.
+- **Traces:** **OpenTelemetry Collector → Grafana Tempo** (`1–5%` head sampling on healthy gRPC/API calls; `100%` tail sampling on errors, latency `> 500 ms`, and break-glass requests).
+- **Dashboards & Alerting:** Version-controlled Grafana dashboards + Alertmanager routing to PagerDuty/Slack/Teams.
 
-## Logs
+---
 
-### Product Logs
+## 3. Core Metrics Catalog
 
-Purpose: debug and operate the ZeroTrace agent or future backend.
+### 3.1 Endpoint Agent Metrics (Reported via Periodic Heartbeat, Aggregated Per Tenant/OS/Version)
+- `zt_agent_heartbeat_total{os,arch,version,ring}`
+- `zt_agent_cpu_percent{os,version}` / `zt_agent_rss_bytes{os,version}`
+- `zt_agent_sensor_status{os,collector,state}` (`healthy`, `degraded`, `failed`)
+- `zt_agent_events_dropped_total{collector,reason}` (`ringbuf_full`, `wal_shed`, `quota`)
+- `zt_agent_wal_usage_ratio{os}`
+- `zt_agent_dlp_scans_total{outcome}` (`clean`, `match`, `timeout`, `bypassed`, `error`)
+- `zt_agent_dlp_scan_duration_ms` (histogram)
+- `zt_agent_enforce_latency_ms{action}` (histogram: `allow`, `warn`, `block`)
+- `zt_agent_hook_fail_open_total{hook}`
+- `zt_agent_tamper_events_total{os,type}`
+- `zt_agent_bundle_version_info{bundle_seq}` (drift detection)
 
-Recommended fields:
+### 3.2 Edge, Streaming & Data Plane Metrics
+- **Edge (`zerotrace-ingest`):** `zt_ingest_rpc_duration_ms`, `zt_ingest_bytes_total`, `zt_ingest_rejected_total{reason}` (`mtls_invalid`, `schema`, `rate_limit`, `tenant_mismatch`), `zt_ingest_active_streams`.
+- **Kafka / Redpanda:** Under-replicated partitions, consumer group lag per topic (`zt.telemetry.raw.v1`, `zt.dlp.findings.v1`, `zt.alerts.v1`), ISR shrink events, disk utilization.
+- **Apache Flink:** Checkpoint duration & failure count, RocksDB compaction latency, backpressure ratio, watermark lag (`event_time` vs `processing_time`), dedupe drop count.
+- **ClickHouse:** Insert batch latency, active merges, parts-per-partition (`> 300` warning), query p99 latency, replication queue lag, disk usage.
+- **Iceberg:** Snapshot age, small-file count pending compaction, commit failure count.
+- **Evidence Vault & KMS:** Upload latency/errors, KMS decrypt latency/errors, break-glass access count, expired-object deletion count.
 
-1. timestamp
-2. level
-3. component
-4. message
-5. collector name
-6. config version
-7. rule bundle version
-8. error detail
+### 3.3 Detection Quality Metrics
+- `zt_detection_alerts_total{rule_id,severity,action}` (spikes flag FP storms)
+- `zt_detection_analyst_disposition_total{rule_id,disposition}` (`true_positive`, `false_positive`, `benign_expected`)
+- `zt_dlp_user_override_total{policy_id,justification_category}` (tracks `warn` prompt friction)
+- `zt_export_delivery_lag_seconds{integration_type}` & `zt_export_dlq_total`
 
-Examples:
+---
 
-1. collector startup success or failure
-2. config reload result
-3. alert emit failure
-4. queue backlog or drop warning
+## 4. SLIs, SLOs & Error-Budget Burn Alerts
 
-### Monitored-Host Telemetry
+| Service / Capability | SLI Definition | SLO Target | Monthly Error Budget | Fast Burn Page |
+| --- | --- | --- | --- | --- |
+| **Ingestion Availability** | Valid mTLS batches accepted (`OK` or valid `RESOURCE_EXHAUSTED` not caused by platform fault) | `99.95%` | `21.6 min` | `> 14.4x` for `5 m` (SEV-1) |
+| **Control Plane API** | Non-5xx HTTP/gRPC responses under rate limit | `99.95%` | `21.6 min` | `> 14.4x` for `5 m` (SEV-1) |
+| **Alert Delivery Latency** | Event timestamp → queryable alert in ClickHouse/Console (`p99`) | `< 5 s` | `99.9%` windows | `> 10 s` for `10 m` (SEV-2) |
+| **Alert Durability** | Acknowledged alerts persisted to Kafka + Iceberg | `99.999%` | `0.43 min` | Any `acks` loss (SEV-0) |
+| **Inline Enforcement Latency** | Endpoint sync DLP/policy decision (`p99`) | `< 50 ms` | `99%` heartbeats | `> 100 ms` across `> 5%` ring (SEV-2) |
+| **Agent Health Ratio** | Enrolled active hosts with all Tier-1 collectors healthy | `>= 98%` | `2%` fleet | `< 95%` in Ring 0/1 (halt rollout) |
+| **SIEM Export Freshness** | Alert creation → delivered to customer webhook/HEC (`p95`) | `< 30 s` | `99.5%` | Lag `> 5 min` (SEV-2) |
 
-Purpose: support security detection and investigation.
+*Error-Budget Policy:* When a service exhausts `> 50%` of its monthly error budget, non-security feature launches freeze until reliability actions are landed.
 
-Recommended handling:
+---
 
-1. treat events and alerts as security data, not app logs
-2. store alerts separately from product logs
-3. avoid logging raw event payloads in operational logs
+## 5. Required Operational Dashboards
 
-## Metrics
+1. **Executive Fleet & Posture:** Active hosts by OS, collector coverage %, policy enforcement breakdown (`monitor`/`warn`/`block`), top triggered DLP classifiers, open High/Critical incidents, MTTD/MTTR.
+2. **Agent Rollout & Ring Health:** Crash rates, CPU/RAM p50/p95/p99, DLP scan latency, `fail_open` rates, bundle drift comparing Ring 0 vs Ring 1 vs Ring 2.
+3. **Ingestion & Streaming Pipeline:** EPS sustained/burst, edge rejections, Kafka lag, Flink checkpointing/backpressure, ClickHouse insert & query latency, Iceberg compaction lag.
+4. **DLP Quality & Friction:** Classifier hit rates, analyst TP/FP ratios, `warn`-mode user override rates, top bypassed/circuit-broken paths.
+5. **Security, Audit & Evidence Vault:** Failed mTLS/auth spikes, break-glass requests, denied cross-tenant checks, KMS latency, agent tamper alerts, SIEM export DLQ depth.
 
-### Core Agent Metrics
+---
 
-| Metric | Meaning | Why It Matters |
-| --- | --- | --- |
-| `zt_agent_uptime_seconds` | Agent runtime duration | Detect crash loops |
-| `zt_collector_health` | Per-collector health state | Coverage visibility |
-| `zt_events_received_total` | Count of normalized events | Baseline activity and pipeline continuity |
-| `zt_events_dropped_total` | Count of dropped events | Data loss signal |
-| `zt_event_processing_latency_seconds` | Event pipeline latency | Detect slow correlation path |
-| `zt_active_correlation_windows` | Number of in-flight windows | Detect state growth or stuck windows |
-| `zt_rules_evaluated_total` | Rule evaluation count | Rule engine throughput |
-| `zt_alerts_emitted_total` | Alert count by severity and rule | Detection volume and drift |
-| `zt_alert_emit_failures_total` | Failed alert writes or sends | Reliability risk |
-| `zt_config_reload_total` | Config reload attempts and outcomes | Operational safety |
+## 6. Diagnostic Bundle (`ztctl diag collect`)
 
-### Collector Metrics
-
-1. process event rate
-2. file event rate
-3. archive event rate
-4. network event rate
-5. collector-specific error counters
-6. collector lag or queue depth where applicable
-
-## Tracing
-
-### MVP Position
-
-The local-only agent does not need distributed tracing.
-
-### Future Design
-
-Distributed tracing becomes useful when ZeroTrace has an optional control plane with:
-
-1. API gateway
-2. config service
-3. alert ingestion service
-4. rule distribution service
-
-If introduced, tracing must cover service-to-service product operations only. It must not include raw monitored-host telemetry payloads in spans.
-
-## Health Signals
-
-### Required Agent Health Signals
-
-1. process collector health
-2. file collector health
-3. archive collector health
-4. network collector health
-5. config validity
-6. last alert write success
-7. event drop rate
-
-### Degraded States That Must Be Visible
-
-1. collector unavailable due to missing capability
-2. event drops above threshold
-3. alert file unwritable
-4. rule bundle missing or invalid
-5. clock skew or timestamp anomalies
-
-## Telemetry Quality Monitoring
-
-Telemetry quality is separate from raw software uptime. The agent can be alive and still blind.
-
-### Quality Signals
-
-1. sudden drop to zero in a collector that should be active
-2. large mismatch between process activity and file or network activity
-3. no sensitive path hits across a host class where some are expected
-4. repeated path classification failures
-5. excessive event drops during bursts
-
-### Suggested Quality Checks
-
-1. alert if `zt_events_received_total` is flat for a host that was recently active
-2. alert if one collector is degraded for more than `15m`
-3. flag hosts with zero alerts and zero sensitive hits for extended periods as potential blind spots
-
-## Detection Pipeline Monitoring
-
-```mermaid
-flowchart TD
-    A[Collector inputs] --> B[Normalization]
-    B --> C[Enrichment]
-    C --> D[Correlation windows]
-    D --> E[Rule evaluation]
-    E --> F[Alert emission]
-
-    A1[coverage metrics] --> A
-    B1[schema error counter] --> B
-    C1[classification hit rate] --> C
-    D1[state size and eviction] --> D
-    E1[rule match rate] --> E
-    F1[emit failures] --> F
-```
-
-### Pipeline Indicators
-
-1. schema normalization failures
-2. enrichment classification misses
-3. correlation state growth beyond expected bounds
-4. rule match rate changes after config or rule updates
-5. alert emission failures or backlog growth
-
-## Alerting Recommendations
-
-### Product or Platform Alerts
-
-1. agent down or restart loop
-2. collector health failed
-3. event drops exceed threshold
-4. config reload failure
-5. local alert store write failure
-6. future control-plane ingestion backlog exceeds threshold
-
-### Detection-Quality Alerts
-
-1. sudden spike in alerts after a rule update
-2. sudden collapse in alert volume across many hosts
-3. hosts with persistent coverage gaps
-4. sustained false-positive incident declared by detections team
-
-## SLI and SLO Suggestions
-
-### MVP Local Agent
-
-| SLI | Target SLO |
-| --- | --- |
-| Agent runtime healthy | `99.5%` |
-| At least one expected collector healthy on supported hosts | `>= 99%` |
-| p95 alert generation latency after final triggering event | `< 5s` |
-| Local alert write success | `>= 99.9%` |
-
-### Future Control Plane
-
-| SLI | Target SLO |
-| --- | --- |
-| Alert ingestion acceptance | `>= 99.9%` |
-| Config retrieval success | `>= 99.5%` |
-| Rule retrieval latency p95 | `< 2s` |
-
-## Data Retention Guidance
-
-1. product metrics retention should support trend analysis and release regression review
-2. product logs should be retained long enough to troubleshoot recent incidents
-3. monitored-host telemetry retention must be intentional and documented separately from product telemetry
-
-## Operational Dashboards
-
-Recommended dashboard sections:
-
-1. agent health by collector
-2. event and alert throughput
-3. top rules by alert volume
-4. event drop trends
-5. config version distribution
-6. rule bundle version distribution
-
-## Review Cadence
-
-1. review metrics and alert thresholds before each release
-2. review false-positive and blind-spot indicators after each rule bundle change
-3. review telemetry minimization boundaries whenever new fields are proposed
+When troubleshooting an endpoint, operators run `ztctl diag collect` (or trigger remotely via Fleet Action). It produces a signed, encrypted tarball containing:
+- Agent/sensor versions, OS/kernel/driver metadata, capability check output.
+- Redacted effective config (all secrets, tokens, salt references stripped).
+- Collector health, WAL usage counters, DLP timing histograms, recent operational JSON logs.
+- Optional self-test verification results — **zero user file contents or match values**.

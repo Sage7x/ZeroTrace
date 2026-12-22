@@ -1,299 +1,102 @@
-# ZeroTrace UI and UX Specification
+# ZeroTrace UI/UX Specification (Web Console, Endpoint Prompts & CLI)
 
-## UX Scope
+- **Document Status:** Enterprise Design Baseline (Pre-Implementation)
+- **Version:** `2.0.0`
+- **Last Updated:** 2026-12-22
 
-The ZeroTrace MVP is CLI-first. The UI must help operators install, validate, run, inspect, and troubleshoot a host-local detection agent without requiring a backend.
+---
 
-- `Assumption:` The primary operator uses a shell on a Linux server or through SSH.
-- `Assumption:` Machine-readable output matters as much as human-readable output.
-- `Future Design:` An optional self-hosted web console may exist later, but it must not define or block the local UX.
+## 1. Experience Surfaces
 
-## UX Principles
+ZeroTrace serves four distinct user experiences:
+1. **Enterprise Web Console (`zerotrace-ui`)** — React/TypeScript SPA for CISOs, SOC analysts, DLP engineers, fleet operators, and auditors.
+2. **Endpoint User Prompts (macOS / Windows)** — Respectful, low-friction native notifications and justification dialogs when DLP `warn` or `block` triggers.
+3. **Operator & CI/CD CLI (`ztctl`)** — Automation-friendly JSON/table CLI for policy validation, EDM compilation, diagnostics, rollouts, and air-gapped operations.
+4. **Local Agent Diagnostics** — Compact status/self-test output for endpoint engineers debugging installs directly on hosts.
 
-1. Prefer short, high-signal terminal output over chatty logs.
-2. Separate operational messages from security alerts.
-3. Make degraded coverage explicit.
-4. Keep output script-friendly and stable.
-5. Make local troubleshooting possible without reading source code.
+---
 
-## CLI Command Structure
-
-### Top-Level Commands
+## 2. Web Console Information Architecture
 
 ```text
-zerotrace run
-zerotrace status
-zerotrace config validate
-zerotrace config print
-zerotrace rules list
-zerotrace alerts tail
-zerotrace events stream
-zerotrace self-test exfil
-zerotrace version
+ZeroTrace Console
+├── Overview                 # Executive posture, MTTD/MTTR, fleet coverage, top exfil channels
+├── Incidents & Alerts       # Correlated cross-host cases, SLA timers, triage queue
+│   └── Investigation View   # Process→File/DLP→Taint→Network graph + Evidence Vault break-glass
+├── Fleet & Rollouts         # Multi-OS inventory (Linux/macOS/Windows), health, Ring 0/1/2 rollouts
+├── DLP Studio               # Classifiers, custom rules, live dry-run sandbox, shadow-mode metrics
+│   ├── EDM / IDM Datasets   # Salted fingerprint bundle status, expiry, coverage, upload CLI helper
+│   └── Policies             # Scope, channels (file/archive/clipboard/USB/egress), monitor/warn/block
+├── Detection Rules          # Sigma + CEL bundles, signed version history, Iceberg backtest runner
+├── Evidence Vault           # Break-glass approval queue, active time-bound grants, Legal Holds
+├── Audit & Compliance       # Immutable hash-chained audit explorer, GDPR erasure, framework reports
+└── Settings                 # SSO/SCIM, RBAC/ABAC roles, KMS/BYOK, SIEM/SOAR exports, enrollment tokens
 ```
 
-### Command Semantics
+---
 
-| Command | Purpose | Default Output |
-| --- | --- | --- |
-| `zerotrace run` | Start the agent in foreground mode | Alerts to `stdout`, operational logs to `stderr` |
-| `zerotrace status` | Show collector health, rule count, config version, recent throughput | Human summary |
-| `zerotrace config validate` | Validate syntax and semantic config correctness | Human summary with non-zero exit on error |
-| `zerotrace config print` | Print effective config after defaults are applied | YAML or JSON |
-| `zerotrace rules list` | Show loaded rules and metadata | Table or JSON |
-| `zerotrace alerts tail` | Follow recent alerts from local store | Human or JSON Lines |
-| `zerotrace events stream` | Stream normalized events for debugging | JSON Lines |
-| `zerotrace self-test exfil` | Run a safe simulation scenario against the current detector | Human summary and generated alert IDs |
-| `zerotrace version` | Show build metadata | Single line |
+## 3. Critical Enterprise Workflows
 
-### Common Flags
+### 3.1 Incident Triage & Lineage Graph
+- **Unified Timeline:** Displays correlated events across multiple hosts sorted by UTC (with local-timezone toggle), showing OCSF class badges (`Process`, `File`, `DLP`, `Archive`, `Network`, `USB`, `Clipboard`).
+- **Interactive Lineage Graph:** Visualizes `User → Process Tree → Tainted File → Archive → Outbound Destination`, highlighting blocked edges in red and warned edges in amber.
+- **Triage Actions:** Assign owner, change status (`new`, `investigating`, `contained`, `resolved`, `false_positive`), isolate/unisolate host (RBAC gated), attach notes/ticket link (Jira/ServiceNow), export sanitized OCSF JSON.
+
+### 3.2 Evidence Vault Dual-Control Break-Glass Flow
+1. Analyst views **masked preview** by default (`AKIA****MPLE`, `zt_tok_9f8a…`).
+2. Clicking **Request Unmasked Evidence** opens a modal requiring:
+   - Linked incident/ticket ID
+   - Concise business justification
+   - Requested TTL (`5–15 min`, default `15 min`)
+3. Request enters `pending_approval` queue; an independent **Evidence Approver** (cannot be the requester) approves or denies with MFA step-up.
+4. Once approved, UI renders the decrypted snippet in a **non-persistent, watermarked viewer** (copy/download disabled by default; audited view event emitted on open).
+5. Grant auto-expires at TTL; viewer immediately clears memory.
+
+### 3.3 DLP Policy Studio & Live Dry-Run Sandbox
+- Split-pane editor combining Sigma/CEL syntax highlighting, live validation (`RE2`/`Vectorscan` safety check rejects backtracking regexes inline), and instant test against pasted **synthetic** sample text or uploaded test fixtures (client-side scan preview when possible—never persisted).
+- Displays estimated **shadow-mode impact** across historical telemetry before allowing promotion from `monitor` → `warn` → `block`.
+- Enforces **dual-approval confirmation** before flipping any policy covering `> 100` hosts to `block`.
+
+### 3.4 Ring-Based Fleet Rollouts
+- Visual funnel comparing **Ring 0 (Canary 1%) → Ring 1 (Pilot 10%) → Ring 2 (GA 100%)** side-by-side on CPU p95, RAM p95, crash rate, `fail_open` rate, and DLP latency.
+- One-click **Pause** and **Rollback** buttons persistently pinned on active rollouts.
+
+---
+
+## 4. Endpoint End-User UX (`warn` / `block`)
+
+- **Tone:** Clear, helpful, non-punitive—explains *what* was flagged (classifier category, never raw secrets echoed in screenshots), *why* policy applies, and *what to do next*.
+- **`warn` Dialog (Business Justification):**
+  - Options: *Cancel Transfer* (default safe action) or *Proceed With Justification* (structured dropdown: Approved Vendor, Customer Request, Internal Backup, False Positive + optional note).
+  - Keyboard accessible, dark/light OS-native theme, automatically records override disposition for DLP tuning.
+- **`block` Notification:** States destination/channel blocked, policy name, short correlation reference ID for IT helpdesk tickets, and optional *Report False Positive* button.
+
+---
+
+## 5. `ztctl` CLI Specification
+
+Consistent JSON (`--output json|table|yaml`), exit codes (`0` ok, `1` error, `2` validation/policy fail, `3` auth fail, `4` conflict), shell completion, and no interactive prompts when `--non-interactive` is set.
 
 ```text
---config /etc/zerotrace/config.yaml
---output human|json|jsonl|yaml
---log-format text|json
---log-level debug|info|warn|error
---no-color
+ztctl auth login | status | logout
+ztctl agents list | get <id> | isolate <id> | unisolate <id> | revoke <id> | uninstall-token <id>
+ztctl fleet rollouts list | create | pause <id> | promote <id> | rollback <id>
+ztctl rules validate <dir> | test <dir> | backtest <rule-id> | publish <dir>
+ztctl dlp test --policy <file> --input <sample>
+ztctl edm compile --input <csv> --salt-env <VAR> --out <bundle.zt>
+ztctl edm upload <bundle.zt>
+ztctl incidents list | get <id> | resolve <id> --disposition <tp|fp|benign>
+ztctl evidence request <evidence_id> --ticket <id> --reason <text>
+ztctl audit verify-chain --from <date> --to <date>
+ztctl diag collect --out <diag.tar.zst>
+ztctl self-test                         # Runs benign synthetic exfil/DLP check on local host
 ```
 
-## Terminal Output Behavior
+---
 
-### Output Rules
+## 6. Design System & Accessibility
 
-1. Commands intended for human inspection default to human-readable output when connected to a TTY.
-2. `run` and `events stream` must support newline-delimited JSON for piping.
-3. Security alerts and operational logs must use separate streams in foreground mode:
-   - alerts: `stdout`
-   - product logs: `stderr`
-4. Color is allowed only for TTY output and must be disabled automatically for non-TTY output.
-5. Timestamps should default to ISO 8601 UTC.
-
-### Human Output Example: Status
-
-```text
-$ zerotrace status
-
-ZeroTrace Agent Status
-----------------------
-Host:              web-01
-Mode:              local
-Version:           0.1.0-dev
-Config:            /etc/zerotrace/config.yaml
-Config Version:    cfg_2026_03_09_01
-
-Collectors
-  process          healthy
-  file             healthy
-  archive          healthy
-  network          degraded   destination bytes unavailable
-
-Rules Loaded:      8 enabled / 0 disabled
-Event Rate (1m):   142 events/min
-Alerts (24h):      2 high, 3 medium, 0 critical
-State Windows:     11 active
-```
-
-### Human Output Example: Rules List
-
-```text
-$ zerotrace rules list
-
-RULE ID                                        SEVERITY  STATUS   LOOKBACK
-linux.exfil.sequence.archive_then_egress       high      enabled  10m
-linux.exfil.sequence.bulk_collect_then_upload  high      enabled  15m
-linux.exfil.sequence_key_material_access       medium    enabled  10m
-```
-
-## Alert Formatting
-
-### Human-Readable Alert
-
-```text
-[HIGH] Sensitive file collection followed by archive and outbound connection
-Alert ID:       alt_01JZT5N2Y3QSM8B3W3R3NQ4KJJ
-Rule ID:        linux.exfil.sequence.archive_then_egress
-Host:           web-01
-Process Tree:   bash(4044) -> tar(4182)
-User:           deploy (uid=1001)
-Window:         2026-03-09T13:25:02Z to 2026-03-09T13:31:20Z
-
-Evidence
-  13:25:02Z  file.read        /home/deploy/.ssh/id_rsa
-  13:25:19Z  file.read        /srv/backups/prod.sql.gz
-  13:31:19Z  archive.create   /tmp/stage.tgz via tar
-  13:31:20Z  network.connect  203.0.113.24:443 external=true
-
-Summary
-  Process tree led by bash accessed 37 sensitive files, created an archive,
-  and connected to an external destination within 6 minutes.
-```
-
-### JSON Alert Expectations
-
-1. One alert per line in `jsonl` mode.
-2. Field names must match the documented alert schema.
-3. Stable top-level keys are required for downstream parsing.
-4. Redacted fields must remain syntactically present rather than being silently omitted.
-
-## Config UX
-
-### Goals
-
-1. Make it obvious which config file is active.
-2. Catch invalid paths, durations, and mutually incompatible settings before runtime.
-3. Surface warnings for weak but technically valid settings.
-
-### Config Validation UX
-
-```text
-$ zerotrace config validate --config /etc/zerotrace/config.yaml
-
-OK  config parsed
-OK  collectors.process.enabled = true
-OK  collectors.file.sensitive_paths = 3 paths
-WARN output.alert_file does not exist yet; will be created at runtime
-WARN privacy.capture_command_line = full increases secret exposure risk
-```
-
-### Validation Failure UX
-
-```text
-$ zerotrace config validate
-
-ERROR invalid configuration
-  field: collectors.network.backend
-  value: rawsocket
-  reason: supported values are auto, ebpf, audit
-
-Hint: run `zerotrace config print --output yaml` to inspect effective defaults.
-```
-
-### Effective Config UX
-
-Operators should be able to see which defaults were applied, especially for:
-
-1. correlation windows
-2. enabled collectors
-3. sensitive path patterns
-4. allowlisted destinations
-5. privacy and redaction settings
-
-## Error Handling UX
-
-### UX Requirements
-
-1. Errors must identify the failing subsystem.
-2. Errors must explain the operational impact.
-3. Recoverable errors should suggest the next command to run.
-4. Fatal startup errors should exit non-zero with a single clear reason.
-
-### Exit Code Proposal
-
-| Exit Code | Meaning |
-| --- | --- |
-| `0` | Success |
-| `2` | Invalid config |
-| `3` | Missing privileges or unsupported kernel capability |
-| `4` | Collector startup failure |
-| `5` | Runtime degraded state escalated to fatal |
-| `10` | Self-test failed to produce expected alert |
-
-### Example Startup Failure
-
-```text
-ERROR failed to start file collector
-component=file
-reason=fanotify permission denied
-impact=sensitive file access detection is unavailable
-next_step=run `zerotrace status --output json` after correcting privileges
-```
-
-## ASCII Wireframes
-
-### `zerotrace alerts tail --follow`
-
-```text
-+--------------------------------------------------------------------------------+
-| ZeroTrace Alerts Tail                                                          |
-+--------------------------------------------------------------------------------+
-| Time (UTC)            Sev    Host     Rule                                User  |
-| 2026-03-09T13:31:20Z  HIGH   web-01   archive_then_egress                 deploy|
-| 2026-03-09T12:07:44Z  MED    db-02    key_material_access                 root  |
-+--------------------------------------------------------------------------------+
-| Selected Alert                                                                 |
-| Title: Sensitive file collection followed by archive and outbound connection   |
-| Process Tree: bash(4044) -> tar(4182)                                          |
-| Destinations: 203.0.113.24:443                                                 |
-| Sensitive Hits: /home/deploy/.ssh/id_rsa, /srv/backups/prod.sql.gz             |
-| Recommendation: isolate host, inspect shell history, rotate exposed secrets    |
-+--------------------------------------------------------------------------------+
-```
-
-### `zerotrace status --output human`
-
-```text
-+-------------------------------------------------------------------+
-| ZeroTrace Agent Status                                            |
-+-------------------------------------------------------------------+
-| Host        web-01             Mode            local               |
-| Version     0.1.0-dev          Config Version  cfg_2026_03_09_01  |
-| Rules       8 enabled          Active Windows  11                  |
-+-------------------------------------------------------------------+
-| Collector   Health    Notes                                        |
-| process     healthy   audit backend                                |
-| file        healthy   3 sensitive roots watched                    |
-| archive     healthy   process-plus-file correlation                |
-| network     degraded  bytes_sent unavailable on this kernel        |
-+-------------------------------------------------------------------+
-| Last Alert   2026-03-09T13:31:20Z  high  archive_then_egress       |
-+-------------------------------------------------------------------+
-```
-
-## Future Web Console Concepts
-
-`Future Design:` An optional self-hosted web console should not attempt to reproduce a generic SIEM. It should stay focused on exfiltration sequences, host health, and detection tuning.
-
-### Dashboard Objects
-
-1. Multi-host health summary
-2. Alert queue with evidence-first triage
-3. Rule coverage and suppression tuning
-4. Host detail page with collector health and recent sequence timeline
-
-### ASCII Mockup: Self-Hosted Web Console
-
-```text
-+------------------------------------------------------------------------------------------------+
-| ZeroTrace Hosts                                                                                |
-+------------------------------------------------------------------------------------------------+
-| Agents Healthy  184/191      Alerts Today  23       High Severity  4       Config Drift  3    |
-+------------------------------------------------------------------------------------------------+
-| Hosts With Issues                                                                              |
-| web-01   high alert open       file access -> tar -> external TLS                              |
-| db-02    collector degraded    network bytes unavailable                                       |
-| ci-07    config drift          old rule bundle                                                 |
-+------------------------------------------------------------------------------------------------+
-| Recent High Alerts                                                                             |
-| web-01   archive_then_egress    deploy   203.0.113.24:443   6m sequence                        |
-| build-03 bulk_collect_upload   runner   s3.us-east-1.amazonaws.com                              |
-+------------------------------------------------------------------------------------------------+
-```
-
-### Future Web Console States
-
-```mermaid
-stateDiagram-v2
-    [*] --> HostOverview
-    HostOverview --> AlertQueue
-    AlertQueue --> AlertDetail
-    AlertDetail --> HostDetail
-    HostDetail --> RuleCoverage
-    RuleCoverage --> HostOverview
-```
-
-## Accessibility and Usability Notes
-
-1. Human output must remain readable over SSH and on narrow terminal widths.
-2. Do not rely on color alone to convey severity or health.
-3. JSON modes must not depend on ANSI formatting or column alignment.
-4. Alert summaries should fit within a terminal log stream without wrapping into unreadable blocks.
+- **Accessibility:** Target **WCAG 2.2 AA** compliance — full keyboard navigation, visible focus rings, ARIA landmarks, `>= 4.5:1` contrast, never convey severity by color alone (always pair color + icon + text label).
+- **Theme:** Light & Dark mode support with semantic severity tokens (`Critical`, `High`, `Medium`, `Low`, `Info`) and monospace tabular numerals for hashes, PIDs, timestamps, and metrics.
+- **Density:** Comfortable & Compact table modes for SOC analysts triaging high-volume queues; persistent column/filter state synced to URL query parameters for shareable investigation links.
+- **Security Hygiene:** Strict Content Security Policy (CSP), zero inline HTML rendering of attacker-controlled filenames/cmdlines/headers, ANSI escape stripping in log/CLI viewers, masked secrets by default everywhere.
