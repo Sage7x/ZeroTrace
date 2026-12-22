@@ -2,32 +2,33 @@
 
 ## Project Model
 
-ZeroTrace is a maintainer-led open-source project.
+ZeroTrace is a maintainer-led open-source project governed transparently through Special Interest Groups (SIGs), RFCs, and Architecture Decision Records (ADRs).
 
-## Decision Making
+## Roles
 
-1. Small changes can be merged through normal maintainer review.
-2. Material changes to architecture, telemetry scope, privilege model, schemas, or release process should be discussed before implementation.
-3. Architectural decisions should be captured in ADRs when they change long-term project direction.
+- **Contributors:** Submit issues, RFCs, docs, tests, rules, and pull requests.
+- **Reviewers:** Trusted domain experts with triage and code-review authority in a SIG area.
+- **Maintainers:** Own architecture integrity, security boundaries, release signing, and final merge decisions.
+- **Security Maintainers:** Hold veto authority over changes affecting cryptography, kernel/driver privilege, DLP privacy boundaries, tenant isolation, or signing infrastructure.
 
-## Maintainer Responsibilities
+## Special Interest Groups (SIGs)
 
-Maintainers are expected to:
+1. **SIG-Agent:** Go runtime, Linux eBPF CO-RE/`fanotify`, macOS ESF/NE, Windows Minifilter/ETW/WFP, tamper resistance.
+2. **SIG-DLP-Detection:** Content-aware DLP engine, EDM/IDM, CEL/Sigma compilers, rule packs, accuracy benchmarks.
+3. **SIG-Platform-Data:** Ingestion gateway, Kafka/Redpanda, Flink, ClickHouse, Iceberg, PostgreSQL RLS, API/Fleet, Helm/Terraform.
+4. **SIG-Security:** Threat model, Evidence Vault, mTLS/PKI, compliance mappings, fuzzing, SLSA L3 supply chain.
 
-1. review contributions fairly and consistently
-2. protect the project's security and privacy boundaries
-3. keep docs aligned with implementation
-4. avoid expanding scope in ways that dilute the product focus
-5. communicate breaking changes clearly
+## Decision-Making & RFC/ADR Process
 
-## Scope Discipline
-
-ZeroTrace is focused on detecting likely data exfiltration behavior on Linux hosts. The project should resist drifting into a generic catch-all security platform without strong technical justification.
+1. **Routine changes:** Single maintainer/reviewer approval (two approvals for `native/` drivers, `crypto/`, `audit/`, multi-tenant isolation, and CI release pipelines).
+2. **Material architectural changes:** Require a written RFC / issue discussion and a new or superseding ADR under `docs/adr/`.
+3. **Consensus:** Decisions favor lazy consensus with documented tradeoffs; unresolved deadlocks are resolved by maintainer majority vote (with Security Maintainer veto on security regressions).
 
 ## Release Stewardship
 
-Before `1.0`, releases are best-effort and should favor correctness and operator safety over speed. Security-relevant and schema-relevant changes require especially careful review.
+- All releases are built from protected tags via hermetic CI pipelines with SLSA L3 provenance, SBOMs, and signed artifacts.
+- Breaking schema, API, or platform-support changes require advance deprecation notice per [docs/Supported-Platforms.md](docs/Supported-Platforms.md).
 
-## Governance Changes
+## Governance Evolution
 
-Governance can evolve as the contributor base grows, but changes should be documented in this file and reflected in contributor-facing docs.
+Changes to this document require maintainer approval and a clear rationale in the pull request history.

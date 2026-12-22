@@ -1,552 +1,495 @@
-# ZeroTrace Technical Design Document
+# ZeroTrace Technical Design Document (TDD)
 
-## Design Context
+- **Document Status:** Master Architecture Specification (Pre-Implementation)
+- **Version:** `2.0.0`
+- **Last Updated:** 2026-12-22
+- **Related ADRs:** [0001](adr/0001-multi-platform-fleet-architecture.md) · [0002](adr/0002-content-aware-dlp-with-privacy-controls.md) · [0003](adr/0003-kafka-flink-clickhouse-iceberg-pipeline.md) · [0004](adr/0004-ocsf-event-model-and-cel-sigma-rules.md) · [0005](adr/0005-zero-trust-mtls-and-evidence-vault.md) · [0006](adr/0006-os-native-telemetry-and-enforcement.md)
 
-ZeroTrace currently has no implemented Go packages in the repository. This document defines the intended MVP architecture for an open-source, Linux-first behavioral detection agent that can operate locally without a control plane.
+> **Status Note:** No production source code exists yet in this repository. Interfaces, package layouts, schemas, ports, topic names, and capacity figures below represent the authoritative target design.
 
-- `Assumption:` The agent will be implemented in Go `1.23+`.
-- `Assumption:` The first supported execution model is a long-running system service managed by `systemd`.
-- `TBD:` Final Linux signal sources will be selected after prototyping on target kernels and distros.
+---
 
-## Technical Objectives
+## 1. System Architecture Overview
 
-1. Collect minimal host telemetry required to detect likely exfiltration behavior.
-2. Normalize heterogeneous low-level signals into a stable internal event schema.
-3. Correlate related events in memory with bounded resource usage.
-4. Evaluate explicit, testable rules that produce explainable alerts.
-5. Operate in local-only mode with optional future extension to a control plane.
+ZeroTrace is organized into four strictly decoupled planes:
 
-## High-Level Architecture
+1. **Endpoint Plane (`zerotrace-agent`)** — Multi-platform Go `1.23+` runtime with thin OS-native adapters for Linux, macOS, and Windows, executing streaming content-aware DLP inspection, local behavioral correlation, inline enforcement, and encrypted WAL buffering.
+2. **Ingestion & Streaming Plane** — Zero-trust mTLS gRPC edge gateway (`zerotrace-ingest`), Apache Kafka / Redpanda event backbone, and Apache Flink stateful cross-host correlation & enrichment.
+3. **Data & Evidence Plane** — ClickHouse hot OLAP cluster, Apache Iceberg warm/cold lakehouse, PostgreSQL 16+ HA control store, Valkey cache, and a network-isolated, KMS-envelope-encrypted **Evidence Vault**.
+4. **Control & Presentation Plane** — API server (`zerotrace-api`), Fleet & Policy Orchestrator (`zerotrace-fleet`), Export Workers (`zerotrace-export`), React/TypeScript Web Console (`zerotrace-ui`), and `ztctl` CLI.
+
+```mermaid
+flowchart TB
+    subgraph Endpoints["Endpoint Plane (Linux / macOS / Windows)"]
+        L["Linux Agent<br/>eBPF CO-RE + fanotify + uprobes"]
+        M["macOS Agent<br/>ESF SysExt + Network Extension"]
+        W["Windows Agent<br/>Minifilter + ETW + WFP"]
+    end
+
+    subgraph Edge["Ingestion Edge"]
+        LB["L7 LB / Envoy<br/>TLS 1.3 + mTLS"]
+        ING["zerotrace-ingest<br/>gRPC/HTTP2 + Quota + Schema Val"]
+    end
+
+    subgraph Streaming["Streaming & Correlation Plane"]
+        KF["Kafka / Redpanda<br/>RF=3, Zstd, Schema Registry"]
+        FL["Apache Flink<br/>Enrichment + Cross-Host CEP + Risk"]
+        EXP["zerotrace-export<br/>SIEM / SOAR / Webhooks"]
+    end
+
+    subgraph Storage["Data & Evidence Plane"]
+        CH["ClickHouse Cluster<br/>Hot OLAP (30-90d)"]
+        ICE["Apache Iceberg<br/>S3/GCS/Azure/MinIO (1-7y WORM)"]
+        PG["PostgreSQL 16 HA<br/>Control, RBAC, RLS, Audit"]
+        VK["Valkey Cluster<br/>Revocation, Rate Limits, ETags"]
+        EV["Evidence Vault<br/>Isolated Bucket + Per-Tenant KMS CMK"]
+    end
+
+    subgraph Control["Control & Presentation Plane"]
+        API["zerotrace-api<br/>OpenAPI 3.1 / gRPC"]
+        FLT["zerotrace-fleet<br/>Ring Rollouts + Signed Bundles"]
+        UI["zerotrace-ui<br/>Web Console"]
+        CLI["ztctl CLI"]
+    end
+
+    L & M & W -- "gRPC mTLS (443/8443)<br/>SPIFFE SAN" --> LB
+    L & M & W -. "Pre-signed PUT (opt-in<br/>envelope-encrypted blobs)" .-> EV
+    LB --> ING --> KF
+    KF --> FL
+    FL --> CH & ICE & EXP
+    FL --> PG
+    API <--> PG & CH & VK
+    API -- "Break-Glass (Dual Control)" --> EV
+    FLT <--> PG & VK
+    FLT -- "Signed Bundles / Actions" --> ING
+    UI & CLI <--> API
+```
+
+---
+
+## 2. Repository & Monorepo Layout
+
+Planned canonical Go/multi-language monorepo structure:
+
+```text
+ZeroTrace/
+├── api/
+│   ├── proto/zerotrace/v1/        # gRPC & Protobuf contracts (buf managed)
+│   └── openapi/                   # Source specs matching docs/openapi.yaml
+├── cmd/
+│   ├── zerotrace-agent/           # Cross-platform agent daemon entrypoint
+│   ├── zerotrace-ingest/          # mTLS gRPC ingestion gateway
+│   ├── zerotrace-api/             # REST + gRPC control-plane API server
+│   ├── zerotrace-fleet/           # Policy compiler, signer & ring orchestrator
+│   ├── zerotrace-export/          # SIEM / SOAR / webhook delivery workers
+│   └── ztctl/                     # Operator & CI/CD CLI
+├── internal/
+│   ├── agent/
+│   │   ├── core/                  # Runtime lifecycle, watchdog, health, config
+│   │   ├── collector/             # Collector interfaces + platform adapters
+│   │   │   ├── linux/             # eBPF CO-RE (bpf/ C sources), fanotify, uprobe TLS
+│   │   │   ├── darwin/            # XPC bridge to macOS ESF/NE Swift extension
+│   │   │   └── windows/           # Named-pipe/ALPC bridge to Minifilter/WFP/ETW
+│   │   ├── dlp/                   # Streaming MIME, unpackers, Vectorscan/RE2, EDM/IDM
+│   │   ├── taint/                 # Inode/process data-taint propagation tracker
+│   │   ├── correlate/             # Local bounded lineage graph + CEP window store
+│   │   ├── policy/                # CEL evaluator, compiled Sigma engine, enforcer
+│   │   ├── wal/                   # Encrypted disk-backed WAL + priority shedder
+│   │   ├── vaultclient/           # Client-side DEK envelope encryption uploader
+│   │   └── transport/             # gRPC mTLS client, CSR rotation, retry/jitter
+│   ├── schema/                    # OCSF v1.3+ mappers & Protobuf validators
+│   ├── control/                   # Tenants, RBAC/ABAC, SSO/SCIM, cases, break-glass
+│   ├── audit/                     # Hash-chained signed audit logger
+│   └── crypto/                    # Envelope encryption, Ed25519/Sigstore verify, KMS
+├── native/
+│   ├── linux-bpf/                 # libbpf/CO-RE C programs & BTF test harnesses
+│   ├── macos-sysext/              # Swift EndpointSecurity + NetworkExtension appex
+│   └── windows-drivers/           # KMDF/Minifilter & WFP callout C/C++ drivers
+├── jobs/
+│   └── flink-correlator/          # Apache Flink stateful enrichment & cross-host CEP
+├── web/                           # React + TypeScript + Vite console (zerotrace-ui)
+├── deploy/
+│   ├── helm/zerotrace/            # Umbrella Helm chart (HA + air-gapped values)
+│   ├── terraform/                 # AWS / GCP / Azure reference modules
+│   ├── compose/                   # Single-node PoC / dev lab stack
+│   └── packaging/                 # deb, rpm, pkg/MDM, msi/Intune templates
+├── rules/                         # Built-in DLP classifiers & Sigma correlation packs
+└── docs/                          # Architecture, ops, security, QA & OpenAPI specs
+```
+
+---
+
+## 3. Unified Endpoint Agent (`zerotrace-agent`)
+
+### 3.1 Privilege-Separated Process Model
+
+Every OS runs two trust domains:
+1. **Minimal Native Sensor (`zt-sensor` / SysExt / Drivers):** Holds kernel/OS privileges, emits raw metadata + bounded content-stream slices over local authenticated IPC (ring buffer / XPC / ALPC / Unix domain socket with peer-cred check), and enforces synchronous `ALLOW`/`WARN`/`DENY` verdicts.
+2. **Core Go Runtime (`zerotrace-agent`):** Runs unprivileged where supported (dedicated `zerotrace` user/sandbox with strict seccomp/sandbox profiles), executes DLP scanning, taint tracking, CEL/Sigma correlation, WAL persistence, envelope encryption, and mTLS streaming.
 
 ```mermaid
 flowchart LR
-    subgraph Host["Linux Host"]
-        A[Process Collector]
-        B[File Collector]
-        C[Archive Collector]
-        D[Network Collector]
-        E[Normalizer and Enrichment]
-        F[Correlation State]
-        G[Rule Engine]
-        H[Alert Emitter]
-        I[CLI and Status API]
-        J[Local Alert Store]
-    end
-
-    A --> E
-    B --> E
-    C --> E
-    D --> E
-    E --> F
-    F --> G
-    G --> H
-    H --> J
-    H --> I
-    F --> I
+    K["Kernel / OS Hooks<br/>(eBPF / ESF / Minifilter+WFP)"] --> S["Native Sensor Shim<br/>(Minimal C/Swift/Kernel)"]
+    S -- "Zero-copy RingBuf / XPC / IPC" --> N["Normalizer<br/>(OCSF v1.3+)"]
+    N --> T["Taint Tracker<br/>(PID + Inode Lineage)"]
+    N --> D["Streaming DLP Engine<br/>(Vectorscan + RE2 + EDM/IDM)"]
+    D --> T
+    T --> C["Local CEP Correlator<br/>& CEL/Sigma Evaluator"]
+    C -- "Sync Verdict (<50ms p99)" --> S
+    C --> EVU["Evidence Encryptor<br/>(Opt-In DEK + KMS)"]
+    C --> WAL["Encrypted WAL Spool<br/>(AES-256-GCM, 2GB cap)"]
+    WAL --> GRPC["gRPC/mTLS Sender<br/>(Zstd Batches)"]
+    EVU -. "Direct HTTPS PUT" .-> VAULT["Evidence Vault"]
 ```
 
-## System Components
+### 3.2 OS-Native Collector & Enforcement Matrix
 
-| Component | Responsibility | MVP Notes |
-| --- | --- | --- |
-| Collector manager | Starts, stops, and health-checks all collectors | Must surface partial collector failure clearly |
-| Process collector | Captures process execution metadata and parent-child relations | Required for tool attribution and process tree correlation |
-| File collector | Captures metadata for file open/read/enumeration on configured paths | Must avoid content capture |
-| Archive collector | Detects creation of archive/compressed artifacts | Implemented through process and file event correlation |
-| Network collector | Captures outbound connection attempts and destination metadata | No packet payload capture |
-| Normalizer | Converts raw collector signals into a versioned internal event schema | Central compatibility boundary |
-| Enrichment | Adds tags such as sensitivity label, external destination, archive tool family | Keeps rules simpler |
-| Correlation store | Maintains short-lived behavioral state windows in memory | No database required for MVP |
-| Rule engine | Evaluates sequence and threshold rules against state changes | Deterministic and testable |
-| Alert emitter | Produces JSON alerts and human-readable summaries | Can write to stdout and local file |
-| Config loader | Reads, validates, and reloads config | Must reject unsafe or inconsistent config |
-| CLI | Operates the agent and exposes local status | Core operator UX for MVP |
-
-## Event Pipeline
-
-```mermaid
-sequenceDiagram
-    participant K as Kernel or OS Signal Source
-    participant C as Collector
-    participant N as Normalizer
-    participant E as Enrichment
-    participant S as Correlation State
-    participant R as Rule Engine
-    participant A as Alert Emitter
-
-    K->>C: raw signal
-    C->>N: raw collector event
-    N->>E: normalized event
-    E->>S: event with tags and identities
-    S->>R: updated activity window
-    R->>A: matched rule and evidence
-    A-->>A: format, persist, emit
-```
-
-### Pipeline Stages
-
-1. Raw signal capture from Linux-specific mechanisms.
-2. Normalization into a stable `Event` structure.
-3. Enrichment with sensitivity, destination classification, and process lineage.
-4. Correlation state update keyed by process tree and time window.
-5. Rule evaluation triggered by relevant state changes.
-6. Alert creation, output formatting, and optional local persistence.
-
-## Collectors
-
-### Process Collector
-
-Purpose: observe process starts, executable paths, parent-child relationships, effective user, and command context needed for attribution.
-
-- `Assumption:` Preferred sources are Linux audit or eBPF tracepoints, with fallback based on host capability.
-- Required fields:
-  - `pid`, `ppid`, `uid`, `gid`
-  - executable path
-  - command line or redacted argument summary
-  - working directory if safely available
-  - container or cgroup context if present
-- Detection relevance:
-  - identifies archive and transfer tools
-  - anchors activity windows to a subject process tree
-  - distinguishes user-initiated activity from system daemons
-
-### File Collector
-
-Purpose: observe file access on configured sensitive roots and sensitive-looking filename patterns.
-
-- `Assumption:` MVP uses path-scoped monitoring to control noise and overhead.
-- Required behaviors:
-  - detect open/read or enumeration-like access events
-  - tag paths against sensitivity policies
-  - capture metadata only: path, inode if available, uid, pid, operation, timestamps
-- Explicitly excluded:
-  - file content capture
-  - full filesystem crawling by default
-- Risk:
-  - some collection mechanisms expose open events more reliably than reads; rule tuning must account for backend limitations
-
-### Network Collector
-
-Purpose: observe outbound connection attempts and classify internal vs external destinations.
-
-- Required fields:
-  - source process identity
-  - destination IP, port, and resolved hostname if available
-  - protocol
-  - connection direction
-  - bytes sent if cheaply observable, otherwise `TBD`
-- MVP interpretation:
-  - a connection is suspicious when it follows sensitive file access or archive creation within the correlation window
-- Excluded:
-  - packet payload capture
-  - TLS interception
-
-### Archive Collector
-
-Purpose: detect data staging or packaging steps before transfer.
-
-- `Assumption:` MVP archive detection will combine process execution and file creation evidence instead of parsing archive contents.
-- Sources:
-  - process executions of common tools: `tar`, `zip`, `7z`, `gzip`, `xz`, `bzip2`
-  - output file creations matching archive extensions or temp staging patterns
-- Key outputs:
-  - tool family
-  - target archive path
-  - size metadata if available
-  - linked upstream sensitive file activity
-
-## Event Schema
-
-The normalized event is the compatibility boundary between collectors and the detection engine.
-
-### Event Structure
-
-| Field | Type | Required | Description |
+| Capability | Linux (`5.15+`) | macOS (`13+`) | Windows (`10/11`, `Server 2019+`) |
 | --- | --- | --- | --- |
-| `event_id` | string | yes | Stable unique ID for the event |
-| `schema_version` | string | yes | Event schema version, starting at `v1` |
-| `event_type` | string | yes | One of `process.exec`, `file.open`, `file.read`, `file.enumerate`, `archive.create`, `network.connect` |
-| `occurred_at` | RFC3339 timestamp | yes | Original event time on host |
-| `host` | object | yes | Host identity and OS metadata |
-| `actor` | object | yes | Process/user responsible for the action |
-| `file` | object | conditional | File context for file or archive-related events |
-| `network` | object | conditional | Network context for outbound connection events |
-| `archive` | object | conditional | Archive metadata for archive events |
-| `labels` | map[string]string | no | Enrichment labels such as `sensitivity=secret` |
-| `collector` | object | yes | Collector name and backend type |
+| **Process Exec / Lineage** | eBPF CO-RE `sched_process_exec`/`fork`/`exit` (`auditd` fallback) | ESF `NOTIFY_EXEC`/`FORK`/`EXIT` | `PsSetCreateProcessNotifyRoutineEx` + ETW Kernel-Process |
+| **File Read / Write / Rename** | eBPF LSM `file_open`/`rename`, `fanotify` (`FAN_OPEN_PERM`) | ESF `AUTH_OPEN`/`RENAME`/`UNLINK` | Signed Minifilter driver (`IRP_MJ_CREATE`/`WRITE`/`SET_INFORMATION`) |
+| **Archive & Staging Detection** | Process tool attribution (`tar`, `zip`, `7z`, `gzip`, `xz`, `bzip2`) + magic-byte header scan | Same + ESF file-write events | Same + Minifilter post-write events |
+| **Clipboard & USB / Removable Media** | `udev`/mount-flag events + X11/Wayland scoped clipboard broker (opt-in workstation profile) | `DiskArbitration` + `NSPasteboard` change monitor | Minifilter volume attach + Win32 clipboard sequence monitor |
+| **Network & DNS** | eBPF `cgroup/sock_ops`, `tcp_sendmsg`, `udp_sendmsg`, DNS parser | `NEFilterDataProvider` (socket/flow metadata + DNS) | WFP callout driver (TCP/UDP/QUIC flows + DNS) |
+| **Policy-Scoped TLS / HTTP Egress DLP** | OpenSSL/BoringSSL/Go `crypto/tls` `uprobes` or optional local transparent proxy | `NETransparentProxyProvider` (root-CA trust via MDM) | WFP redirect to local TLS inspection proxy (root-CA trust via GPO/Intune) |
+| **Inline Enforcement** | eBPF LSM / `fanotify` deny; `tc`/cgroup socket drop | ESF `AUTH_*` deny; NE flow drop; native user dialog (`warn`) | Minifilter deny; WFP drop; toast/modal justification (`warn`) |
+| **Container / K8s Context** | cgroup v2 ID, PID/MNT/NET namespace, CRI socket metadata | Docker/Colima VM socket metadata (best-effort) | Windows Container / Hyper-V silo metadata |
 
-### Host Object
+**Fail-Open / Fail-Closed Contract:** Each enforcement hook exposes an explicit `on_timeout` and `on_sensor_fault` policy (`fail_open` default for production servers to protect availability; `fail_closed` opt-in for high-assurance classified/air-gapped endpoints). Synchronous hook timeout default is `50 ms` (configurable `10–250 ms`).
 
-| Field | Description |
-| --- | --- |
-| `host_id` | Agent-local or managed identity |
-| `hostname` | Current hostname |
-| `os` | Example: `linux` |
-| `kernel_version` | Host kernel version |
-| `container_context` | Optional cgroup or container metadata |
-
-### Actor Object
-
-| Field | Description |
-| --- | --- |
-| `pid` | Process ID |
-| `ppid` | Parent process ID |
-| `process_name` | Short process name |
-| `executable_path` | Full executable path if available |
-| `command_line` | Redacted or truncated command line |
-| `uid` | User ID |
-| `username` | Username if resolvable |
-| `session_id` | Optional login/session reference |
-| `process_tree_id` | Stable correlation key for the process tree |
-
-### Example Event
-
-```json
-{
-  "event_id": "evt_01JZT5G1TX7A3XKED2CN6F8M4R",
-  "schema_version": "v1",
-  "event_type": "archive.create",
-  "occurred_at": "2026-03-09T13:31:19Z",
-  "host": {
-    "host_id": "host_web_01",
-    "hostname": "web-01",
-    "os": "linux",
-    "kernel_version": "6.6.12"
-  },
-  "actor": {
-    "pid": 4182,
-    "ppid": 4044,
-    "process_name": "tar",
-    "executable_path": "/usr/bin/tar",
-    "command_line": "tar -czf /tmp/stage.tgz [REDACTED]",
-    "uid": 1001,
-    "username": "deploy",
-    "process_tree_id": "ptree_5a2fca7c"
-  },
-  "archive": {
-    "path": "/tmp/stage.tgz",
-    "format": "tar.gz",
-    "tool": "tar"
-  },
-  "labels": {
-    "sequence_stage": "archive",
-    "sensitivity_context": "contains_sensitive_inputs"
-  },
-  "collector": {
-    "name": "archive",
-    "backend": "process-plus-file"
-  }
-}
-```
-
-## Alert Schema
-
-Alerts must be explainable and stable enough for downstream ingestion.
-
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `alert_id` | string | yes | Unique alert ID |
-| `schema_version` | string | yes | Alert schema version |
-| `rule_id` | string | yes | Triggering rule |
-| `severity` | string | yes | `low`, `medium`, `high`, `critical` |
-| `confidence` | string | yes | `low`, `medium`, `high` |
-| `title` | string | yes | Short alert title |
-| `summary` | string | yes | One-paragraph explanation |
-| `first_seen_at` | timestamp | yes | Earliest related event |
-| `last_seen_at` | timestamp | yes | Latest related event |
-| `host` | object | yes | Host context |
-| `primary_actor` | object | yes | Main process/user context |
-| `evidence` | array | yes | Ordered event excerpts supporting the alert |
-| `recommended_actions` | array | no | Triage suggestions |
-| `mitre_attack` | array | no | Techniques such as `T1005`, `T1560`, `T1041` |
-| `status` | string | yes | `open` initially |
-
-### Example Alert
-
-```json
-{
-  "alert_id": "alt_01JZT5N2Y3QSM8B3W3R3NQ4KJJ",
-  "schema_version": "v1",
-  "rule_id": "linux.exfil.sequence.archive_then_egress",
-  "severity": "high",
-  "confidence": "high",
-  "title": "Sensitive file collection followed by archive and outbound connection",
-  "summary": "Process tree led by /usr/bin/bash accessed 37 sensitive files, created /tmp/stage.tgz, and initiated an outbound connection to 203.0.113.24:443 within 6 minutes.",
-  "first_seen_at": "2026-03-09T13:25:02Z",
-  "last_seen_at": "2026-03-09T13:31:20Z",
-  "host": {
-    "host_id": "host_web_01",
-    "hostname": "web-01"
-  },
-  "primary_actor": {
-    "pid": 4044,
-    "process_name": "bash",
-    "uid": 1001,
-    "username": "deploy"
-  },
-  "evidence": [
-    {
-      "event_type": "file.read",
-      "occurred_at": "2026-03-09T13:25:02Z",
-      "detail": "Read /home/deploy/.ssh/id_rsa"
-    },
-    {
-      "event_type": "archive.create",
-      "occurred_at": "2026-03-09T13:31:19Z",
-      "detail": "Created /tmp/stage.tgz using tar"
-    },
-    {
-      "event_type": "network.connect",
-      "occurred_at": "2026-03-09T13:31:20Z",
-      "detail": "Connected to 203.0.113.24:443"
-    }
-  ],
-  "recommended_actions": [
-    "Isolate host from network if activity is unauthorized",
-    "Inspect the parent shell history and credential use"
-  ],
-  "mitre_attack": [
-    "T1005",
-    "T1560",
-    "T1041"
-  ],
-  "status": "open"
-}
-```
-
-## Collector Interfaces
-
-The MVP should keep collector contracts simple and internal to the agent.
+### 3.3 Core Go Interfaces
 
 ```go
-type Collector interface {
+// SensorAdapter bridges OS-native hooks into the shared Go runtime.
+type SensorAdapter interface {
     Name() string
-    Start(ctx context.Context, out chan<- RawSignal) error
+    Capabilities() CapabilitySet
+    Start(ctx context.Context, events chan<- RawEvent, verdicts <-chan Verdict) error
     Stop(ctx context.Context) error
     Health() ComponentHealth
 }
 
-type Normalizer interface {
-    Normalize(signal RawSignal) (Event, error)
+// DLPScanner executes bounded, linear-time streaming content inspection.
+type DLPScanner interface {
+    Scan(ctx context.Context, input ScanRequest) (ScanResult, error)
+    ReloadPack(ctx context.Context, pack CompiledDLPPack) error
+    Stats() DLPStats
 }
 
-type Rule interface {
-    ID() string
-    Evaluate(window ActivityWindow, event Event) (*Alert, bool)
+// RuleEvaluator evaluates compiled, signed CEL/Sigma policy bundles.
+type RuleEvaluator interface {
+    BundleVersion() string
+    Evaluate(ctx context.Context, win *ActivityWindow, ev *Event) ([]Match, error)
+    Reload(ctx context.Context, bundle VerifiedBundle) error
+}
+
+// WALStore provides crash-safe encrypted buffering with priority shedding.
+type WALStore interface {
+    Append(priority EventPriority, batch []byte) (seq uint64, err error)
+    ReadBatch(afterSeq uint64, maxBytes int) ([]WALRecord, error)
+    Commit(seq uint64) error
+    Usage() WALUsage
 }
 ```
 
-### Interface Design Notes
+### 3.4 Tamper Resistance & Self-Protection
 
-1. Collectors emit `RawSignal` rather than direct alerts.
-2. The normalizer is the only layer allowed to construct first-class `Event` objects.
-3. Rules evaluate the current activity window plus the triggering event, keeping rule logic deterministic.
-4. Health must be queryable per collector for CLI status and monitoring.
+- **Cryptographic signing:** Authenticode EV + WHQL driver signing (Windows), Developer ID + Notarization + ESF entitlement (macOS), signed `.deb`/`.rpm` + IMA/dm-verity compatibility (Linux).
+- **Protected state & config:** Root/SYSTEM/admin-only ACLs (`0700` dirs, `0600` files); agent refuses unsigned or downgraded policy bundles (`monotonic bundle_seq`).
+- **Authenticated uninstall/stop:** Disabling enforcement or uninstalling in managed mode requires a time-bound, host-specific **uninstall token** issued via `zerotrace-api` (logged in audit trail).
+- **Watchdog & tamper alerts:** OS watchdog restarts crashed runtime with exponential backoff; attempts to unload drivers, revoke hooks, kill the daemon, or alter protected configs emit high-priority `agent.tamper_detected` alerts over a fast-path channel.
 
-## Detection Engine Design
+---
 
-The detection engine is sequence-oriented rather than anomaly-driven. The initial rule set should focus on explicit heuristics with strong operator explainability.
+## 4. Content-Aware DLP Engine
 
-### Rule Evaluation Flow
+### 4.1 Multi-Stage Streaming Pipeline
 
 ```mermaid
-flowchart TD
-    A[Normalized event] --> B{Relevant for detection?}
-    B -- no --> C[Update counters only]
-    B -- yes --> D[Load or create activity window]
-    D --> E[Update state features]
-    E --> F[Evaluate matching rules]
-    F --> G{Rule matched?}
-    G -- no --> H[Return]
-    G -- yes --> I[Build alert evidence set]
-    I --> J[Emit alert and mark dedupe key]
+flowchart LR
+    A["Input Slice<br/>(File / Archive / Clipboard / Egress)"] --> B["1. Scope & Size Gate<br/>(Exclusions, <=50MB default,<br/>Circuit Breaker)"]
+    B --> C["2. Magic-Byte MIME<br/>& Text Extractor<br/>(PDF, OOXML, CSV, Code)"]
+    C --> D["3. Bounded Unpacker<br/>(zip/tar/7z/gz/xz,<br/>max depth=3, ratio<=100x)"]
+    D --> E["4. Parallel Matchers<br/>Vectorscan/RE2 · EDM Bloom/HMAC<br/>IDM SimHash · Shannon Entropy"]
+    E --> F["5. Validators & Context<br/>Luhn · Mod-97 · Checksums<br/>Proximity Keywords · Confidence"]
+    F --> G["6. Action & Redaction<br/>Tokenize/Mask · CEL Policy<br/>Optional Evidence Vault"]
 ```
 
-### Rule Model
+### 4.2 Safety & Resource Bounds
 
-Each rule should define:
+| Safeguard | Default Limit | Rationale |
+| --- | --- | --- |
+| Regex Engine | `Vectorscan`/`Hyperscan` (SIMD); `RE2` fallback | Eliminates catastrophic backtracking (ReDoS) |
+| Max Scan Size | `50 MB` per file (`16 MB` per HTTP body) | Bounds latency & memory; oversized files generate metadata + partial-scan tag |
+| Streaming Chunk | `256 KB` with `4 KB` overlap window | Detects patterns crossing chunk boundaries with constant memory |
+| Archive Recursion Depth | `3` levels | Prevents nested-archive exhaustion |
+| Decompression Ratio Cap | `100:1` (max `256 MB` expanded total) | Defeats zip bombs |
+| Per-File Scan Timeout | `250 ms` sync / `2 s` async | Protects OS responsiveness |
+| Benign Churn Circuit Breaker | Auto-bypass known noisy paths / signed build tools | Prevents CPU starvation during `npm`/`cargo`/backup jobs |
 
-1. Event types of interest.
-2. Lookback window.
-3. Thresholds or sequence ordering constraints.
-4. Filters such as sensitivity label, external destination, or archive tool family.
-5. Deduplication key and suppression period.
-6. Severity and confidence mapping.
+### 4.3 Exact Data Matching (EDM) & Indexed Document Matching (IDM)
 
-### Example MVP Rules
+- **EDM:** Customer runs an offline `ztctl edm compile` job against their authoritative CSV/SQL export **inside their own VPC**. Raw values are normalized, combined with a tenant-specific cryptographic salt, hashed via `HMAC-SHA256`, and encoded into a compact **Bloom filter + sorted truncated-hash table**. Only the digest bundle is uploaded and distributed to agents—zero raw PII ever enters ZeroTrace.
+- **IDM:** Sensitive reference documents (board decks, source repos, contracts) are sharded into rolling n-gram **SimHash / Winnowing fingerprints**. Agents compute matching fingerprint overlap (e.g., `>= 40%` similarity) to detect renamed, copied, or partially edited leaks.
 
-1. `linux.exfil.sequence.archive_then_egress`
-   - sensitive file reads above threshold
-   - archive created within `10m`
-   - external network connection within `2m` of archive
-2. `linux.exfil.sequence.bulk_collect_then_cloud_upload`
-   - rapid access to many sensitive files
-   - execution of `rclone`, `aws`, `curl`, or `scp`
-   - outbound destination not in allowlist
-3. `linux.exfil.sequence_key_material_access`
-   - access to SSH keys, kubeconfig, or `.env`
-   - archive or transfer tool execution within lookback
+### 4.4 Zero-Leakage Evidence Handling
 
-## State and Correlation Model
+- **Default output (all telemetry, ClickHouse, Iceberg, SIEM):** Matched substrings are replaced with deterministic format-preserving masks and tenant-salted tokens:
+  - `matched_preview`: `AKIA****MPLE`
+  - `match_token`: `zt_tok_9f8a3c12…` (allows counting unique leaked secrets across hosts without revealing the secret).
+- **Optional Evidence Vault capture:** Only when a policy sets `capture_evidence: true`:
+  1. Agent generates a random 256-bit `DEK`.
+  2. Encrypts the bounded snippet (`<= 64 KB` context window) with `AES-256-GCM` (AAD = `tenant_id|agent_id|alert_id`).
+  3. Requests a KMS-wrapped `DEK` (or uses cached tenant public key for offline encryption via ECIES/HPKE).
+  4. Uploads ciphertext directly to the isolated Evidence Vault via short-lived pre-signed URL.
+  5. Writes only the opaque `evidence_ref` URI and SHA-256 digest into the alert record.
 
-The MVP uses in-memory state to keep the implementation small and local-first.
+---
 
-### Correlation Key
+## 5. Correlation, Taint Tracking & Rule Engine
 
-Primary key:
+### 5.1 On-Agent Taint Propagation
 
-`host_id + process_tree_id + uid`
+To detect multi-step exfiltration even when filenames are changed or processes fork:
+- When the DLP engine classifies a file/clipboard buffer as sensitive (e.g., `classification=pci.pan`, `severity=high`), the **Taint Tracker** attaches a bounded taint label to the `(device, inode)` tuple and to any reading `process_tree_id`.
+- Subsequent writes/copies/archive creations by a tainted process propagate taint labels (with decay TTL `30 min` and max lineage depth `8`).
+- When a tainted process (or a process reading a tainted archive) opens an external network connection, writes to USB, or hits an unapproved SaaS domain, correlation confidence escalates automatically.
 
-Optional secondary dimensions:
+### 5.2 Dual-Layer Detection Architecture
 
-- destination identity
-- container context
-- archive output path
+| Layer | Engine | Window | Typical Detections |
+| --- | --- | --- | --- |
+| **On-Agent Local CEP** | Compiled CEL + Sigma sequence graphs in bounded ring memory | `1 s – 30 min` | Synchronous DLP block, sensitive-read → archive → egress, key-material theft, clipboard → browser paste, USB copy |
+| **Streaming Fleet CEP** | Apache Flink (`RocksDB` state + object-store checkpoints) | `5 min – 30 days` | Low-and-slow drip uploads, cross-host staging → exfil, impossible-user + bulk DLP surge, compromised-identity egress |
 
-### Activity Window
+### 5.3 Rule Compilation & Signing
 
-Each window tracks:
+1. Authors write **Sigma-compatible YAML** + **CEL expressions** in `zerotrace-ui` or Git.
+2. `zerotrace-fleet` validates syntax, type-checks CEL, verifies regex `RE2`/Vectorscan compatibility (rejecting backreferences/lookarounds), and runs unit fixtures + optional Iceberg historical backtest.
+3. Compiled bundle is signed with **Ed25519 / Sigstore Cosign** and assigned a monotonic `bundle_seq`.
+4. Agents and Flink workers verify signature + monotonicity before atomic hot-reload (keeping the previous bundle warm for instant rollback).
 
-1. first and last event time
-2. counts of file reads and distinct sensitive paths
-3. archive creation events
-4. outbound destinations contacted
-5. tool families executed
-6. event excerpts required to construct evidence
+---
 
-### Retention Strategy
+## 6. Event & Alert Schema (OCSF v1.3+)
 
-- Default active window duration: `15 minutes`
-- Default expired window grace period for dedupe: `30 minutes`
-- Evidence excerpt cap per window: `100` items
-- Oldest evidence is evicted first once caps are reached
+### 6.1 Wire & Storage Format
+- **Agent → Gateway:** Protobuf v3 (`zerotrace.v1.TelemetryBatch`), Zstd-compressed.
+- **Kafka Topics:** Protobuf v3 with Confluent-compatible Schema Registry (`BACKWARD_TRANSITIVE`).
+- **ClickHouse / Iceberg / SIEM Export:** Canonical **OCSF v1.3+** JSON/Parquet:
+  - `1001` File System Activity · `1007` Process Activity · `4001` Network Activity · `4002` HTTP Activity · `4003` DNS Activity · `2001` Security Finding · `2004` Detection Finding · `ext_zt_dlp` Data Security / DLP extension namespace.
 
-### Why In-Memory for MVP
+### 6.2 Canonical Alert Example (Tokenized, Zero-Leakage)
 
-1. Fast correlation path with no local database dependency.
-2. Lower operational complexity for single-host deployment.
-3. Aligns with short-lived exfiltration sequences, which are usually bounded in time.
+```json
+{
+  "metadata": {
+    "version": "1.3.0",
+    "product": { "name": "ZeroTrace", "vendor_name": "ZeroTrace OSS", "version": "1.0.0" },
+    "uid": "alt_01K2M9A8B7C6D5E4F3G2H1J0K9",
+    "tenant_uid": "tnt_acme_prod",
+    "bundle_version": "2026.12.22.4",
+    "correlation_uid": "inc_01K2M9Z7Y6X5W4V3U2T1S0R9Q8"
+  },
+  "class_uid": 2004,
+  "class_name": "Detection Finding",
+  "category_uid": 2,
+  "activity_id": 1,
+  "severity_id": 4,
+  "severity": "High",
+  "confidence_id": 3,
+  "confidence": "High",
+  "status_id": 1,
+  "status": "New",
+  "time": 1797908400000,
+  "finding_info": {
+    "uid": "zt.exfil.dlp_archive_then_egress",
+    "title": "DLP-classified data staged into archive and uploaded to external destination",
+    "types": ["Data Exfiltration", "DLP Violation"],
+    "analytic": { "name": "ZeroTrace Sequence Correlator", "type": "Behavioral + DLP" }
+  },
+  "device": {
+    "uid": "agt_01K0H8G7F6E5D4C3B2A1",
+    "hostname": "dev-mbp-042.corp.internal",
+    "os": { "name": "macOS", "version": "15.2", "cpu_bits": 64 }
+  },
+  "actor": {
+    "user": { "name": "jdoe", "uid": "501", "email_addr": "jdoe@acme.example" },
+    "process": { "pid": 8412, "name": "curl", "parent_process": { "pid": 8301, "name": "zsh" } }
+  },
+  "action": { "name": "block", "enforcement_mode": "block", "decision_latency_ms": 18 },
+  "ext_zt_dlp": {
+    "classifiers": [
+      { "id": "pci.credit_card.pan", "count": 47, "validator": "luhn+bin", "confidence": 0.99 },
+      { "id": "secret.aws.access_key", "count": 2, "validator": "prefix+checksum", "confidence": 0.98 }
+    ],
+    "match_tokens": ["zt_tok_9f8a3c12e4b1", "zt_tok_4d20aa8871c9"],
+    "masked_previews": ["4111-****-****-1111", "AKIA****MPLE"],
+    "taint_chain": ["customers_q4.csv", "/tmp/export.tar.gz", "https://upload.unapproved.example/put"],
+    "evidence_ref": "ev://tnt_acme_prod/2026/12/22/ev_01K2M9A8B7.enc",
+    "evidence_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "attacks": [
+    { "technique": { "uid": "T1005", "name": "Data from Local System" } },
+    { "technique": { "uid": "T1560.001", "name": "Archive via Utility" } },
+    { "technique": { "uid": "T1041", "name": "Exfiltration Over C2 Channel" } }
+  ]
+}
+```
 
-### Known Limitations
+---
 
-1. State is lost on process restart.
-2. Very long, low-and-slow exfiltration campaigns are harder to detect.
-3. Cross-host sequences are impossible without a backend.
+## 7. Distributed Ingestion, Streaming & Data Lake
 
-## Config Model
+### 7.1 Zero-Trust Ingestion Edge (`zerotrace-ingest`)
 
-ZeroTrace should use a single explicit config file, defaulting to `/etc/zerotrace/config.yaml`.
+- Terminates **TLS 1.3 + mTLS**; extracts immutable `tenant_id` and `agent_id` from the certificate SPIFFE SAN (`spiffe://zerotrace.<tenant_id>/agent/<agent_id>`). Request-body tenant IDs are rejected if mismatched.
+- Validates Protobuf payload size (`<= 4 MB` compressed batch), schema version, and clock skew (`> 5m` flagged for enrichment, never silently dropped).
+- Enforces token-bucket rate limits per agent and per tenant (backed by local memory + periodic Valkey sync). Over-quota requests return gRPC `RESOURCE_EXHAUSTED` with `retry-after` jitter metadata so agents retain data in their WAL.
+- Sends bidirectional control hints (policy bundle ETag, pending fleet action notification, certificate renewal signal).
 
-### Config Example
+### 7.2 Kafka / Redpanda Topics
+
+| Topic | Key | Partitions (100k Cell) | Retention | Purpose |
+| --- | --- | --- | --- | --- |
+| `zt.telemetry.raw.v1` | `tenant_id:host_id` | `128` | `72 h` | Process, file, DNS, network, clipboard/USB telemetry |
+| `zt.dlp.findings.v1` | `tenant_id:host_id` | `64` | `7 d` | Tokenized DLP classifier/EDM/IDM findings |
+| `zt.alerts.v1` | `tenant_id:host_id` | `32` | `14 d` | Correlated endpoint + fleet alerts |
+| `zt.audit.v1` | `tenant_id` | `16` | `30 d` | Immutable platform, RBAC, and break-glass audit events |
+| `zt.actions.v1` | `tenant_id:agent_id` | `16` | `24 h` | Fleet commands (isolate, collect diag, force sync) |
+| `zt.dlq.v1` | `source_topic` | `8` | `14 d` | Malformed / poison-pill records for inspection |
+
+Producer defaults: `acks=all`, `enable.idempotence=true`, `compression.type=zstd`, RF=`3`, `min.insync.replicas=2`.
+
+### 7.3 Stream Processing (`jobs/flink-correlator`)
+
+1. **Deduplication & Ordering:** Idempotent dedupe by `(tenant_id, event_id)` inside RocksDB state (`1 h` TTL) with bounded out-of-orderness watermarks (`30 s`).
+2. **Enrichment Joins:** Broadcast state refreshed from PostgreSQL/Valkey for host metadata, cloud tags, IdP user risk, approved SaaS destinations, and GeoIP/ASN.
+3. **Cross-Host Correlation:** Keyed by `(tenant_id, user_identity)` and `(tenant_id, match_token)` and `(tenant_id, destination_domain)` with sliding windows (`15 m` to `30 d`) to catch distributed staging and repeated exfil of the same secret/file hash.
+4. **Incident Grouping:** Clusters related alerts sharing actors, taint tokens, or destinations into correlated `incidents` with computed composite risk scores (`0–100`).
+5. **Dual Sinks:** Writes hot rows to ClickHouse (async batched `10k` rows or `1 s`), appends Iceberg Parquet files (`64–256 MB` target, `5 min` commit interval), emits alerts to `zt.alerts.v1` for `zerotrace-export`.
+
+### 7.4 Multi-Tier Storage Architecture
+
+| Store | Data | Retention | Partition / Key Strategy | Isolation |
+| --- | --- | --- | --- | --- |
+| **ClickHouse** | Telemetry, DLP findings, alerts | `30–90 d` hot (TTL tier to S3 optional) | `PARTITION BY (tenant_id, toYYYYMM(event_time))`, `ORDER BY (tenant_id, class_uid, event_time, device_uid)` | Row policy per tenant + dedicated DB option for silo tier |
+| **Apache Iceberg** | All OCSF history, audit logs | `1–7 yr` (WORM Object Lock for audit) | Hidden partitioning `(tenant_id, day(event_time), class_uid)` + Z-order compaction | Prefix + IAM policy / customer-managed bucket option |
+| **PostgreSQL 16 HA** | Tenants, agents, policies, cases, RBAC, audit index | Persistent + `35 d` PITR | B-tree indexes prefixed with `tenant_id` | Mandatory Row-Level Security (RLS) enforced on app role |
+| **Valkey Cluster** | Revoked cert serials, rate limits, hot ETags, sessions | Ephemeral (`TTL` driven) | Namespaced `zt:<tenant_id>:*` | Logical ACL + TLS |
+| **Evidence Vault** | Envelope-encrypted raw DLP snippets | Policy TTL (`7–365 d`), legal hold | `ev/<tenant_id>/YYYY/MM/DD/<uuid>.enc` | Isolated VPC/account boundary, per-tenant CMK, dual-control |
+
+### 7.5 Reference Cell Sizing & Capacity Math (`100,000` Endpoints)
+
+*Assumptions:* Avg `1.5` events/sec/host sustained (`150,000` EPS), `3.3x` burst (`500,000` EPS), avg `1.8 KB` raw JSON / `~380 B` Zstd-compressed Protobuf on wire.
+
+- **Sustained Ingestion:** `150,000 × 380 B ≈ 57 MB/s` (`~4.9 TB/day` compressed on wire).
+- **Kafka Disk (72h raw, RF=3):** `4.9 TB × 3 days × 3 replicas ≈ 44 TB` usable SSD/NVMe (provision `~60 TB` with 25% headroom).
+- **ClickHouse Hot (30d, ~8x columnar Zstd compression vs JSON):** `150,000 × 86,400 × 30 × 1.8 KB / 8 ≈ 87 TB` raw compressed → `~174 TB` replicated (`RF=2`) across e.g. `12` shards × `2` replicas (`~8 TB` NVMe/node).
+- **Iceberg Cold (1 yr, Parquet+Zstd):** `~1 PB` object storage (standard → IA/Glacier tiering drastically reduces cost; high-volume benign file-read events downsampled/aggregated by policy).
+- **Edge Gateway (`zerotrace-ingest`):** `12–16` stateless pods (`4 vCPU / 8 GB RAM`) sustained, HPA up to `40` pods for burst.
+- **Flink Correlator:** `16–32` TaskManagers (`8 vCPU / 32 GB RAM`, local NVMe for RocksDB state) with `2x` burst headroom.
+
+---
+
+## 8. Control Plane & Fleet Orchestration
+
+- **`zerotrace-api`:** OpenAPI 3.1 REST + gRPC management plane. Enforces OIDC/SAML 2.0 JWT validation, RBAC/ABAC middleware, PostgreSQL RLS session variable (`app.tenant_id`), rate limits, `Idempotency-Key`, and `ETag`/`If-Match`.
+- **`zerotrace-fleet`:** Manages ring-based staged rollouts:
+  - **Ring 0 (Internal/Canary):** `1%` or designated lab hosts (`min 24h` soak).
+  - **Ring 1 (Pilot):** `10%` of fleet across OS tiers (`min 48h` soak).
+  - **Ring 2 (General Availability):** `100%` progressive wave rollout (`25%`/hr).
+  - **Automatic Rollback Triggers:** Crash-loop rate `> 0.5%`, agent CPU `> 5%` p95 regression, dropped-event rate `> 2%`, or DLP block-error surge.
+- **`zerotrace-export`:** Fan-out workers reading `zt.alerts.v1` and `zt.audit.v1` with per-destination exponential backoff, circuit breakers, DLQ, and HMAC-SHA256 webhook signing (`X-ZeroTrace-Signature-256`, `X-ZeroTrace-Timestamp`).
+
+---
+
+## 9. Agent Configuration Specification
 
 ```yaml
+schema_version: "2.0"
+
 agent:
-  mode: local
+  mode: managed                    # managed | standalone
   log_level: info
   log_format: json
-  state_dir: /var/lib/zerotrace
+  state_dir: /var/lib/zerotrace    # macOS: /Library/Application Support/ZeroTrace; Win: %ProgramData%\ZeroTrace
+  resource_limits:
+    max_cpu_pct: 5
+    max_memory_mb: 300
+
+identity:
+  ca_cert_path: /etc/zerotrace/certs/ca.pem
+  use_hardware_keystore: true      # TPM 2.0 / Secure Enclave / CNG
+  cert_rotation_ratio: 0.5
+
+transport:
+  ingest_endpoints:
+    - ingest.zerotrace.acme.example:443
+  compression: zstd
+  batch_max_events: 500
+  batch_max_wait: 2s
+  wal:
+    enabled: true
+    max_disk_mb: 2048
+    encryption: aes-256-gcm
+    shed_order: [debug, low_telemetry, medium_telemetry] # never shed alerts/audit/tamper
 
 collectors:
-  process:
-    enabled: true
-    backend: auto
+  process: { enabled: true, backend: auto, cmdline_mode: redacted }
   file:
     enabled: true
-    sensitive_paths:
-      - /etc
-      - /home
-      - /srv/backups
-    exclude_paths:
-      - /home/*/.cache
+    backend: auto
+    include_paths: ["/", "/home", "/Users", "C:\\Users"]
+    exclude_paths: ["/proc", "/sys", "**/.cache/**", "**/node_modules/**"]
   network:
     enabled: true
-    classify_private_as_internal: true
-  archive:
+    tls_uprobe_inspection: policy_scoped
+    classify_rfc1918_as_internal: true
+  clipboard_usb:
     enabled: true
-    tools:
-      - tar
-      - zip
-      - 7z
+    clipboard_inspection: true
+    usb_enforcement: true
 
-detection:
-  correlation_window: 15m
-  dedupe_window: 30m
-  default_sensitive_patterns:
-    - "*.pem"
-    - "*.key"
-    - "*.env"
-    - "*.sql"
-    - "*.bak"
-  allowlisted_destinations:
-    - repo.internal.example
+dlp:
+  enabled: true
+  engine: vectorscan               # vectorscan | re2
+  max_file_size_mb: 50
+  max_http_body_mb: 16
+  max_archive_depth: 3
+  max_compression_ratio: 100
+  sync_timeout_ms: 50
+  default_on_timeout: fail_open
+  evidence_vault_enabled: true     # requires explicit policy flag capture_evidence: true
 
-output:
-  alert_stdout: true
-  alert_file: /var/log/zerotrace/alerts.jsonl
-
-privacy:
-  capture_command_line: redacted
-  remote_export_enabled: false
-  path_redaction_mode: none
-
-server:
-  enabled: false
+enforcement:
+  allow_block: true
+  allow_warn_prompt: true
+  allow_host_isolate: true
+  require_uninstall_token: true
 ```
 
-### Config Requirements
+---
 
-1. Validation must fail on unknown collector backends or invalid duration values.
-2. Sensitive path configuration must support allow and exclude lists.
-3. Remote export must be disabled unless explicitly configured.
-4. Rule bundle version and config version should be visible in status output.
+## 10. Failure Modes & Graceful Degradation
 
-## Storage and Logging Approach
-
-### Local State
-
-- In-memory correlation windows for active detection.
-- Local alert file in JSON Lines format for auditability and downstream tailing.
-- Minimal agent metadata under `/var/lib/zerotrace` for runtime status and optional future durable queue.
-
-### Logging
-
-- Product logs are operational logs about the agent itself.
-- Host telemetry is security event data and must never be mixed into product logs by default.
-- Default operational log fields:
-  - timestamp
-  - level
-  - component
-  - message
-  - collector name
-  - config version
-  - error cause
-
-### Durable Queue
-
-- `TBD:` Whether optional control-plane mode requires a disk-backed outbound queue for alerts and config acknowledgements.
-- `Future Design:` A bounded on-disk queue should be added before control-plane-dependent alert delivery is considered production-ready.
-
-## Extensibility Considerations
-
-1. Keep `Event` and `Alert` schemas versioned from the start.
-2. Keep collectors behind interfaces so alternative Linux backends can coexist.
-3. Add new rule packs without changing collector contracts.
-4. Avoid dynamic plugin loading in the MVP; prefer statically linked modules and versioned rule bundles.
-5. Reserve optional server connectivity in config and API contracts without making it mandatory.
-
-## Tradeoffs and Technical Risks
-
-| Decision | Benefit | Cost or Risk |
+| Failure Mode | Impact | Automated Mitigation |
 | --- | --- | --- |
-| Local-only MVP | Fast path to usable OSS project, low infrastructure burden | No multi-host management or cross-host analytics |
-| In-memory correlation | Simple, fast, no local DB | State loss on restart |
-| Metadata-only telemetry | Better privacy and smaller footprint | Lower fidelity than content-aware DLP |
-| Path-scoped file monitoring | Reduced noise and overhead | Misses sensitive files outside configured scope |
-| Explicit heuristic rules | Explainable and testable | Requires ongoing tuning and coverage expansion |
+| **Control plane / network unreachable** | Cannot fetch new policies or deliver alerts live | Agents continue local DLP + enforcement using last signed bundle; buffer telemetry/alerts in encrypted WAL; catch up with jittered backoff |
+| **WAL disk quota reached** | Risk of losing telemetry | Priority shedding drops debug/low-value file reads first; alerts, DLP blocks, and tamper events retained in reserved 15% ring |
+| **OS sensor fault / hook timeout** | Potential app stall or blind spot | `fail_open` default restores OS call immediately; emits `collector.degraded` health event + local watchdog restart |
+| **Bad rule / DLP classifier bundle** | False-positive storm or CPU spike | Atomic shadow-mode check, monotonic version guard, fleet auto-rollback to `bundle_seq - 1` |
+| **Kafka broker / ClickHouse outage** | Delayed console analytics | Edge returns `RESOURCE_EXHAUSTED` (if Kafka unavailable) pushing buffer to agent WAL; Kafka retains 72h–7d during ClickHouse outage |
+| **Flink job restart / crash** | Brief correlation pause | Resumes from latest object-storage checkpoint with RocksDB incremental state; idempotent sinks prevent duplicates |
+| **KMS unavailable** | Cannot unwrap/encrypt new Evidence Vault blobs | Agents buffer encrypted blobs using cached tenant public key (HPKE) or mark `evidence_pending`; alerts still deliver normally |
 
-## Outstanding Technical TBDs
+---
 
-1. `TBD:` Exact collector backend matrix by distro and kernel.
-2. `TBD:` Whether container context is a first-class field in the MVP or Phase 2.
-3. `TBD:` Whether local alert persistence is file-based only or needs a lightweight embedded queue.
-4. `Future Design:` Remote rule distribution and optional control-plane acknowledgement flow.
+## 11. Security & Performance Verification Targets
+
+- **Agent CPU:** `< 2%` steady state, `< 5%` DLP scan burst.
+- **Agent Memory:** `< 150 MB` RSS baseline, `300 MB` hard OS limit.
+- **Sync Enforcement:** `< 50 ms` p99 hook latency.
+- **End-to-End Alert Latency:** `< 5 s` p99 (agent event → Flink → ClickHouse/Console).
+- **Parser Fuzzing:** Continuous OSS-Fuzz/libFuzzer coverage over archive unpackers, OOXML/PDF extractors, Protobuf decoders, and CEL parser.
+- **Supply Chain:** SLSA Level 3, signed container images/binaries/drivers (Cosign + keyless OIDC / EV cert / Apple Notarization), SPDX + CycloneDX SBOMs per release.

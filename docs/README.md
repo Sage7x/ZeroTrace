@@ -1,64 +1,76 @@
-# ZeroTrace Documentation
+# ZeroTrace Documentation Hub
 
-ZeroTrace is an open-source, Linux-first endpoint agent focused on detecting suspicious data collection, archiving, and outbound transfer behavior from a single host. This documentation set is written for the current repository state, which is still pre-implementation.
+ZeroTrace is an enterprise-grade, open-source, multi-platform **Data Loss Prevention (DLP) and Exfiltration Detection & Response** platform. This documentation set is the authoritative pre-implementation architecture baseline.
 
-## Repository State
+> **Status:** Design Baseline v2.0 (pre-implementation). All documents use clean relative links and align to the six accepted Architecture Decision Records (ADRs).
 
-- `Assumption:` The repository is in an early planning phase and is being shaped as an open-source maintainer-led project.
-- `Assumption:` The MVP will be a local CLI-first Go agent with optional future self-hosted central management.
-- `TBD:` Exact collector implementation details will be finalized after Linux prototype validation across target distributions and kernels.
+---
 
-## Recommended Reading Order
+## Reading Paths by Persona
 
-1. [README.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/README.md)
-2. [CONTRIBUTING.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/CONTRIBUTING.md)
-3. [PRD.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/PRD.md)
-4. [TDD.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/TDD.md)
-5. [Supported-Platforms.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Supported-Platforms.md)
-6. [Threat-Model.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Threat-Model.md)
-7. [UI-UX-Spec.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/UI-UX-Spec.md)
-8. [Security-Compliance.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Security-Compliance.md)
-9. [QA-Test-Plan.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/QA-Test-Plan.md)
-10. [Infrastructure-Deployment.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Infrastructure-Deployment.md)
-11. [Observability-Monitoring.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Observability-Monitoring.md)
-12. [DR-IR-Runbooks.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/DR-IR-Runbooks.md)
-13. [SECURITY.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/SECURITY.md)
-14. [SUPPORT.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/SUPPORT.md)
-15. [GOVERNANCE.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/GOVERNANCE.md)
-16. [openapi.yaml](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/openapi.yaml)
-17. [adr/0001-mvp-local-correlation.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/adr/0001-mvp-local-correlation.md)
-18. [adr/0002-telemetry-minimization.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/adr/0002-telemetry-minimization.md)
+- **Architects / Tech Leads:** [PRD](PRD.md) → [TDD](TDD.md) → [ADRs](#architecture-decision-records) → [Threat Model](Threat-Model.md)
+- **Endpoint Engineers (Linux / macOS / Windows):** [TDD](TDD.md) → [ADR 0006](adr/0006-os-native-telemetry-and-enforcement.md) → [Supported Platforms](Supported-Platforms.md) → [QA Test Plan](QA-Test-Plan.md)
+- **Backend / Data Engineers:** [TDD](TDD.md) → [ADR 0003](adr/0003-kafka-flink-clickhouse-iceberg-pipeline.md) → [OpenAPI 3.1](openapi.yaml) → [Observability](Observability-Monitoring.md)
+- **Security / DLP / Compliance:** [Security & Compliance](Security-Compliance.md) → [Threat Model](Threat-Model.md) → [ADR 0002](adr/0002-content-aware-dlp-with-privacy-controls.md) → [ADR 0005](adr/0005-zero-trust-mtls-and-evidence-vault.md)
+- **SRE / Platform Operators:** [Infrastructure & Deployment](Infrastructure-Deployment.md) → [Observability & Monitoring](Observability-Monitoring.md) → [DR & IR Runbooks](DR-IR-Runbooks.md)
+- **Product / UX / SOC Analysts:** [PRD](PRD.md) → [UI/UX Spec](UI-UX-Spec.md) → [OpenAPI 3.1](openapi.yaml)
 
-## Document Index
+---
+
+## Complete Document Index
+
+| Document | Purpose |
+| --- | --- |
+| [PRD.md](PRD.md) | Vision, personas, P0/P1/P2 requirements, DLP/enforcement scope, roadmap, KPIs, and GA exit criteria. |
+| [TDD.md](TDD.md) | Master technical architecture: multi-platform agent, DLP engine, OCSF schema, Kafka/Flink/ClickHouse/Iceberg, sizing math, failure modes. |
+| [Supported-Platforms.md](Supported-Platforms.md) | Linux, macOS, Windows endpoint matrix, driver signing, Kubernetes/backend versions, browser & deprecation policy. |
+| [Threat-Model.md](Threat-Model.md) | STRIDE & MITRE ATT&CK threat register, trust boundaries, DLP/ReDoS/parser risks, tenant isolation, residual risks. |
+| [Security-Compliance.md](Security-Compliance.md) | Zero-trust identity, cryptography/KMS/BYOK, DLP privacy engineering, SOC 2/ISO 27001/PCI/HIPAA/GDPR mapping, SLSA L3 supply chain. |
+| [Infrastructure-Deployment.md](Infrastructure-Deployment.md) | Multi-AZ K8s reference topology, 100k-host sizing, ports, MDM/MSI/DEB/RPM packaging, PKI, air-gapped & CI/CD. |
+| [Observability-Monitoring.md](Observability-Monitoring.md) | OpenTelemetry stack, telemetry separation, metrics catalog, SLIs/SLOs/error budgets, dashboards, diagnostics. |
+| [DR-IR-Runbooks.md](DR-IR-Runbooks.md) | RPO/RTO targets, SEV matrix, 10 operational & security runbooks, DR drills, blameless postmortem template. |
+| [QA-Test-Plan.md](QA-Test-Plan.md) | Testing pyramid, kernel/driver matrix, fuzzing, DLP precision/recall benchmark, canary leak checks, 100k load & chaos testing. |
+| [UI-UX-Spec.md](UI-UX-Spec.md) | Web Console IA, lineage graph, break-glass Evidence Vault UX, DLP Studio, native `warn`/`block` prompts, `ztctl` CLI. |
+| [openapi.yaml](openapi.yaml) | Complete OpenAPI 3.1.0 contract for the enterprise control-plane REST API. |
+
+---
+
+## Architecture Decision Records
+
+| ADR | Decision |
+| --- | --- |
+| [0001-multi-platform-fleet-architecture.md](adr/0001-multi-platform-fleet-architecture.md) | Multi-platform fleet architecture (Linux/macOS/Windows + distributed backend) from day one. |
+| [0002-content-aware-dlp-with-privacy-controls.md](adr/0002-content-aware-dlp-with-privacy-controls.md) | Core on-agent content-aware DLP with default tokenization and isolated Evidence Vault. |
+| [0003-kafka-flink-clickhouse-iceberg-pipeline.md](adr/0003-kafka-flink-clickhouse-iceberg-pipeline.md) | Kafka/Redpanda + Apache Flink + ClickHouse + Apache Iceberg + PostgreSQL HA data platform. |
+| [0004-ocsf-event-model-and-cel-sigma-rules.md](adr/0004-ocsf-event-model-and-cel-sigma-rules.md) | OCSF v1.3+ canonical schema and dual non-Turing-complete CEL/Sigma rule engine. |
+| [0005-zero-trust-mtls-and-evidence-vault.md](adr/0005-zero-trust-mtls-and-evidence-vault.md) | Short-lived SPIFFE mTLS identity, envelope encryption, and dual-control break-glass Evidence Vault. |
+| [0006-os-native-telemetry-and-enforcement.md](adr/0006-os-native-telemetry-and-enforcement.md) | Shared Go runtime over Linux eBPF CO-RE, macOS ESF/NE, and Windows Minifilter/ETW/WFP. |
+
+---
+
+## Root Project Documents
 
 | File | Purpose |
 | --- | --- |
-| [PRD.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/PRD.md) | Defines the product problem, target users, MVP scope, roadmap, and release gates. |
-| [TDD.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/TDD.md) | Describes the Linux-first agent architecture, collectors, event model, rule engine, and technical tradeoffs. |
-| [Supported-Platforms.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Supported-Platforms.md) | Defines supported Linux targets, privileges, deployment boundaries, and compatibility expectations for this OSS project. |
-| [Threat-Model.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Threat-Model.md) | Captures attacker goals, trust boundaries, attack surfaces, and mitigation priorities for ZeroTrace. |
-| [UI-UX-Spec.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/UI-UX-Spec.md) | Specifies the CLI-first experience, terminal output, alert presentation, configuration UX, and optional future self-hosted web-console concepts. |
-| [openapi.yaml](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/openapi.yaml) | Future-facing OpenAPI 3.1 contract for an optional self-hosted ZeroTrace control plane. |
-| [QA-Test-Plan.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/QA-Test-Plan.md) | Quality strategy for unit, integration, end-to-end, performance, adversary simulation, and release validation. |
-| [Infrastructure-Deployment.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Infrastructure-Deployment.md) | Development setup, packaging, CI/CD, release process, and deployment options for the agent and any future self-hosted control-plane components. |
-| [Security-Compliance.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Security-Compliance.md) | Practical security expectations for telemetry handling, least privilege, dependency hygiene, disclosure, and common compliance alignment. |
-| [Observability-Monitoring.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/Observability-Monitoring.md) | Monitoring model for product health, pipeline quality, SLOs, and separation of internal metrics from monitored-host telemetry. |
-| [DR-IR-Runbooks.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/DR-IR-Runbooks.md) | Incident severity model, operational recovery procedures, rollback guidance, and postmortem structure. |
-| [adr/0001-mvp-local-correlation.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/adr/0001-mvp-local-correlation.md) | Records the decision to start with a local-only agent and in-memory correlation engine for the MVP. |
-| [adr/0002-telemetry-minimization.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/adr/0002-telemetry-minimization.md) | Records the decision to minimize telemetry collection and avoid content capture by default. |
+| [README.md](../README.md) | Repository overview and quick navigation. |
+| [CONTRIBUTING.md](../CONTRIBUTING.md) | Contributor workflow, SIG areas, engineering & security review standards. |
+| [SECURITY.md](../SECURITY.md) | Vulnerability disclosure policy, SLA targets, and DLP/evidence boundaries. |
+| [SUPPORT.md](../SUPPORT.md) | Support expectations, tiers, and issue reporting guidelines. |
+| [GOVERNANCE.md](../GOVERNANCE.md) | Maintainer model, SIGs, RFC/ADR process, and release stewardship. |
+| [CODE_OF_CONDUCT.md](../CODE_OF_CONDUCT.md) | Community standards and enforcement. |
 
-## Project Docs Outside `/docs`
+---
 
-| File | Purpose |
-| --- | --- |
-| [CONTRIBUTING.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/CONTRIBUTING.md) | Contributor workflow, review expectations, and change guidelines. |
-| [SECURITY.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/SECURITY.md) | Vulnerability disclosure process and security issue handling for the OSS project. |
-| [SUPPORT.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/SUPPORT.md) | Best-effort support expectations, issue routing, and project support boundaries. |
-| [GOVERNANCE.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/GOVERNANCE.md) | Maintainer roles, decision-making model, and project governance. |
-| [CODE_OF_CONDUCT.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/CODE_OF_CONDUCT.md) | Community participation standards for contributors and maintainers. |
+## Glossary
 
-## Status Markers
-
-- `Assumption:` A design choice made because the codebase has not yet fixed the implementation.
-- `TBD:` A decision or value that must be resolved during implementation or validation.
-- `Future Design:` A feature or interface intentionally left outside the MVP but reserved in the design.
+- **CEL:** Common Expression Language — deterministic, bounded expression evaluator.
+- **CO-RE:** Compile Once – Run Everywhere (Linux eBPF portability using BTF).
+- **DEK / CMK:** Data Encryption Key / Customer-Managed Key (envelope encryption).
+- **EDM / IDM:** Exact Data Matching (salted hash/Bloom) / Indexed Document Matching (SimHash).
+- **ESF / NE:** macOS Endpoint Security Framework / Network Extension.
+- **OCSF:** Open Cybersecurity Schema Framework (`v1.3+`).
+- **RLS:** PostgreSQL Row-Level Security (tenant isolation).
+- **SPIFFE:** Secure Production Identity Framework for Everyone (`spiffe://...` SAN URI).
+- **WAL:** Write-Ahead Log (encrypted disk-backed agent buffer).
+- **WFP:** Windows Filtering Platform.
+- **WORM:** Write Once, Read Many (Object Lock immutable storage).

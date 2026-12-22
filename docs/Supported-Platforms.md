@@ -1,60 +1,94 @@
-# ZeroTrace Supported Platforms
+# ZeroTrace Supported Platforms & Compatibility Matrix
 
-## Purpose
+- **Document Status:** Enterprise Design Target (Pre-Implementation)
+- **Version:** `2.0.0`
+- **Last Updated:** 2026-12-22
 
-This document defines the initial support intent for ZeroTrace as an open-source Linux security agent. It is deliberately conservative because the project is still pre-implementation.
+---
 
-## Support Model
+## 1. Support Tiers
 
-- `Assumption:` Before `1.0`, support is best-effort and driven by maintainer capacity.
-- `Assumption:` Linux is the only in-scope operating system for the MVP.
-- `TBD:` Exact support guarantees will tighten after collector backends are validated in code.
-
-## Target Platform Matrix
-
-| Platform Class | Status | Notes |
+| Tier | Definition | Support & Release Gate |
 | --- | --- | --- |
-| Ubuntu LTS on `amd64` | target | Strong first target for development and CI |
-| Ubuntu LTS on `arm64` | target | Important for cloud and edge hosts |
-| Debian stable on `amd64` | target | Common server baseline |
-| RHEL-compatible 9.x on `amd64` | target | Important for production Linux use cases |
-| Fedora current | best-effort | Useful for early collector validation |
-| Amazon Linux 2023 | best-effort | Useful if compatibility emerges naturally |
-| macOS, Windows, BSD | not supported | Outside MVP scope |
+| **Tier 1 (Full Support)** | Tested continuously in CI, performance benchmarked, signed drivers/extensions, full DLP + enforcement | Blocks GA releases; full patch & security backport SLA |
+| **Tier 2 (Best-Effort / Emerging)** | Validated on release candidates; may use fallback collectors where OS hooks differ | Does not block GA; issues triaged after Tier 1 |
+| **Unsupported** | Not tested; no security or compatibility guarantees | Best-effort community feedback only |
 
-## Kernel and Runtime Expectations
+---
 
-1. `Assumption:` Start with modern LTS kernels in the `5.15+` range.
-2. `TBD:` Minimum kernel version depends on the final process and network collector backend.
-3. `Assumption:` `systemd` is the primary service manager for supported installs.
-4. Containerized deployment is not the primary production model for host monitoring.
+## 2. Endpoint Agent Matrix (`zerotrace-agent`)
 
-## Privilege Expectations
+### 2.1 Linux
 
-1. ZeroTrace will require elevated privileges or Linux capabilities for some collectors.
-2. The project should prefer narrowly scoped capabilities over unrestricted root where possible.
-3. The exact capability set remains `TBD` until collector backends are fixed.
+| Distribution | Version | Arch | Min Kernel | Telemetry & DLP Backend | Enforcement | Tier |
+| --- | --- | --- | --- | --- | --- | --- |
+| Ubuntu LTS | `22.04`, `24.04` | `amd64`, `arm64` | `5.15+` (BTF) | eBPF CO-RE + `fanotify` + TLS `uprobes` | eBPF LSM / `fanotify` / `tc` | **Tier 1** |
+| Debian Stable | `12` (Bookworm) | `amd64`, `arm64` | `6.1+` (BTF) | eBPF CO-RE + `fanotify` + TLS `uprobes` | eBPF LSM / `fanotify` / `tc` | **Tier 1** |
+| RHEL / Rocky / AlmaLinux | `9.x` | `amd64`, `arm64` | `5.14` (RH backports) / `5.15+` | eBPF CO-RE + `fanotify` (`auditd` fallback) | eBPF LSM / `fanotify` | **Tier 1** |
+| Amazon Linux | `2023` | `amd64`, `arm64` | `6.1+` (BTF) | eBPF CO-RE + `fanotify` + TLS `uprobes` | eBPF LSM / `fanotify` | **Tier 1** |
+| SUSE Linux Enterprise | `15 SP5+` | `amd64` | `5.14+` | eBPF CO-RE + `fanotify` | `fanotify` | Tier 2 |
+| RHEL / Rocky | `8.x` | `amd64` | `4.18` (no full LSM) | `auditd` + `fanotify` fallback | `fanotify` (`warn`/`block` limited) | Tier 2 |
+| Fedora | Latest 2 releases | `amd64`, `arm64` | Current | eBPF CO-RE | eBPF LSM | Tier 2 |
+| Alpine / musl hosts | `3.19+` | `amd64`, `arm64` | `6.1+` | eBPF CO-RE (static binary) | `fanotify` | Tier 2 |
 
-## Explicit Non-Targets
+**Container & Kubernetes Support:** Host-level DaemonSet deployment supporting **containerd**, **CRI-O**, and **Docker Engine** with namespace/cgroup-v2 attribution and pod/label enrichment (Kubernetes `1.28+`, OpenShift `4.14+`).
 
-1. container-only visibility as the primary deployment model
-2. unsupported kernels without required collector capabilities
-3. WSL or non-native Linux compatibility layers
-4. desktop-focused UX for the MVP
+**Linux Capabilities (Preferred over unrestricted root where supported):** `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN` (for `fanotify`/`mount` & legacy kernels), `CAP_NET_ADMIN` (for `tc`/cgroup drop), `CAP_SYS_PTRACE` (for `/proc` lineage enrichment), `CAP_DAC_READ_SEARCH` (policy-scoped DLP file inspection).
 
-## Compatibility Policy
+### 2.2 macOS
 
-1. New platform claims should not be added without tests or maintainer validation.
-2. Breaking platform changes must be called out in release notes.
-3. Issues reported on best-effort platforms may be triaged more slowly than target platforms.
+| OS Version | Arch | Subsystems & Entitlements | Packaging / MDM | Tier |
+| --- | --- | --- | --- | --- |
+| macOS `14` Sonoma | `arm64` (Apple Silicon), `amd64` | ESF System Extension + `NEFilterDataProvider` + `NETransparentProxyProvider` | Signed & Notarized `.pkg` + MDM profiles (Jamf, Kandji, Mosyle, Intune) | **Tier 1** |
+| macOS `15` Sequoia | `arm64`, `amd64` | Same | Same | **Tier 1** |
+| macOS `13` Ventura | `arm64`, `amd64` | Same (legacy support window) | Same | Tier 2 |
 
-## Reporting Platform Issues
+**Required MDM Payloads:** System Extension approval, Full Disk Access (TCC/PPPC) for DLP scanning, Network Extension content-filter approval, Notifications permission (for `warn` prompts), and optional managed root-CA trust profile when TLS inspection is enabled.
 
-When filing a compatibility issue, include:
+### 2.3 Windows
 
-1. distro and version
-2. kernel version
-3. architecture
-4. init system
-5. container runtime if relevant
-6. exact failure mode and relevant logs
+| OS Version | Arch | Subsystems & Drivers | Packaging / MDM | Tier |
+| --- | --- | --- | --- | --- |
+| Windows `11` (`22H2+`, `24H2`) | `amd64`, `arm64` | Signed Minifilter + ETW + WFP Callout | EV-signed `.msi` (Intune, SCCM/MECM, GPO) | **Tier 1** |
+| Windows `10` (`22H2` / LTSC) | `amd64` | Signed Minifilter + ETW + WFP Callout | EV-signed `.msi` | **Tier 1** |
+| Windows Server `2022` / `2025` | `amd64` | Signed Minifilter + ETW + WFP Callout | EV-signed `.msi` | **Tier 1** |
+| Windows Server `2019` | `amd64` | Signed Minifilter + ETW + WFP Callout | EV-signed `.msi` | Tier 2 |
+
+**Driver Signing & Compatibility:** All kernel drivers are EV code-signed, **WHQL/HLK-certified** for Secure Boot & HVCI (Hypervisor-Protected Code Integrity / Core Isolation) compatibility, and validated against Patch Tuesday cumulative updates in Ring 0 before general rollout.
+
+### 2.4 Explicitly Unsupported Endpoints
+- End-of-life OS releases without vendor security updates.
+- FreeBSD/OpenBSD/Solaris, iOS/iPadOS/Android, ChromeOS.
+- WSL1/WSL2 as standalone agent targets (monitor the Windows host instead).
+- Linux kernels `< 4.18` without BTF/fanotify support.
+
+---
+
+## 3. Control Plane & Backend Infrastructure Matrix
+
+| Component | Supported Versions | Notes |
+| --- | --- | --- |
+| **Kubernetes** | `1.29 – 1.32` (EKS, GKE, AKS, OpenShift `4.15+`, bare-metal) | Helm v3.14+, multi-AZ required for HA SLA |
+| **Kafka / Redpanda** | Apache Kafka `3.6+` (KRaft) · Redpanda `24.1+` | TLS + SCRAM/mTLS; RF=3 |
+| **Apache Flink** | `1.19+` (Flink Kubernetes Operator) | RocksDB state backend + S3/GCS/Azure checkpoints |
+| **ClickHouse** | `24.8+` LTS (with ClickHouse Keeper) | ReplicatedMergeTree, Zstd |
+| **Apache Iceberg** | Format v2 (REST / Hive / AWS Glue catalog) | S3, GCS, Azure Blob, MinIO (Object Lock for audit) |
+| **PostgreSQL** | `16+` (CloudNativePG / Patroni / RDS / Cloud SQL) | RLS mandatory |
+| **Valkey / Redis** | Valkey `7.2+` / `8.x` | TLS enabled |
+| **KMS / HSM** | AWS KMS, GCP Cloud KMS, Azure Key Vault, HashiCorp Vault Transit | BYOK / HYOK supported |
+| **Identity (SSO/SCIM)** | Okta, Microsoft Entra ID, Google Workspace, Ping, Keycloak | OIDC, SAML 2.0, SCIM 2.0 |
+
+---
+
+## 4. Web Console (`zerotrace-ui`) & CLI (`ztctl`)
+
+- **Browsers:** Latest 2 major releases of Chrome, Edge, Firefox, and Safari (`>= 1280px` desktop optimal; responsive read-only triage down to `768px`).
+- **`ztctl` CLI:** Static binaries for Linux (`amd64`/`arm64`), macOS (`arm64`/`amd64`), and Windows (`amd64`/`arm64`).
+
+---
+
+## 5. Deprecation & Lifecycle Policy
+
+1. **OS/Kernel deprecation:** Minimum `6 months` advance notice before dropping a Tier 1 OS release (aligned with vendor EOL).
+2. **Agent-to-API skew:** Ingestion gateway supports current minor release `N` and previous `N-2` agent minors seamlessly.
+3. **API deprecation:** `/api/v1` endpoints follow RFC 8594 (`Sunset` / `Deprecation` headers) with at least `12 months` migration window for breaking changes.

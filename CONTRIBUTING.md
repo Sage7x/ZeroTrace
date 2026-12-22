@@ -1,58 +1,39 @@
 # Contributing to ZeroTrace
 
-ZeroTrace is an open-source security project. Contributions should improve detection quality, runtime safety, operator clarity, or maintainability without turning the agent into a heavyweight generic EDR.
+ZeroTrace is an open-source, enterprise-grade multi-platform DLP and exfiltration detection platform. Thank you for helping build it.
 
 ## Before You Start
 
-1. Read [README.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/README.md) and [docs/README.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/README.md).
-2. Read [docs/PRD.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/PRD.md) and [docs/TDD.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/docs/TDD.md) before proposing architectural changes.
-3. Read [SECURITY.md](/Users/pramodhkumars/GolandProjects/ZeroTrace/SECURITY.md) before reporting or discussing security-sensitive issues publicly.
+1. Read [README.md](README.md) and the [Documentation Hub](docs/README.md).
+2. Read [docs/PRD.md](docs/PRD.md), [docs/TDD.md](docs/TDD.md), and the relevant ADRs under `docs/adr/` before proposing architectural changes.
+3. Read [SECURITY.md](SECURITY.md) before discussing vulnerabilities, parser exploits, or bypasses publicly.
 
-## Good Contribution Areas
+## Contribution Areas (SIGs)
 
-1. Linux collectors
-2. detection rules and test fixtures
-3. CLI and output ergonomics
-4. docs and threat modeling
-5. packaging and reproducible builds
-6. performance, profiling, and false-positive reduction
+| SIG / Area | Scope |
+| --- | --- |
+| **Endpoint Agents** | Go core runtime, Linux eBPF CO-RE/`fanotify`, macOS ESF/NE, Windows Minifilter/ETW/WFP, WAL |
+| **DLP & Detection** | `Vectorscan`/`RE2` engine, unpackers, validators, EDM/IDM, CEL/Sigma rules & benchmark corpus |
+| **Platform & Data** | `zerotrace-ingest`, Kafka/Flink, ClickHouse, Iceberg, PostgreSQL RLS, `zerotrace-api`/Fleet |
+| **Console & DX** | React/TypeScript UI (`zerotrace-ui`), accessibility, `ztctl` CLI, Helm/Terraform/Compose |
+| **Security & Reliability** | Threat modeling, fuzzing, tenant isolation tests, supply-chain hardening, runbooks |
 
-## Contribution Workflow
+## Workflow
 
-1. Open an issue for significant features, collector backends, schema changes, or rule-pack changes.
-2. Keep pull requests focused. Separate large architecture changes from mechanical cleanup.
-3. Update docs when behavior, config, schemas, or operator workflows change.
-4. Add or update tests for rule changes, config changes, parser changes, and collector behavior.
-5. Use an ADR when a change materially alters architecture, privilege model, telemetry scope, or release process.
+1. Open an issue or RFC before major schema, kernel/driver, cryptography, or DLP-scope changes.
+2. Material architecture changes require an ADR in `docs/adr/`.
+3. Keep PRs focused, well-scoped, and signed off (`git commit -s` / DCO recommended).
+4. Include unit/integration tests and update affected docs/OpenAPI specs in the same PR.
 
-## Engineering Expectations
+## Engineering & Security Standards
 
-1. Prefer small, reviewable changes.
-2. Preserve telemetry minimization. Do not add content capture casually.
-3. Prefer explicit, testable detection logic over opaque scoring.
-4. Keep the local-only experience first-class even if optional control-plane features are added later.
-5. Avoid unnecessary dependencies, especially in low-level collector code.
+1. **Zero-leakage by default:** Never log or emit raw matched secrets/PII outside the isolated, envelope-encrypted Evidence Vault path.
+2. **Linear-time DLP only:** All pattern rules must compile under `Vectorscan` or `RE2` — backtracking regexes are rejected.
+3. **Tenant isolation:** Every query, topic key, cache key, and API handler must enforce verified `tenant_id` boundaries.
+4. **Safe OS hooks:** Kernel/extension changes require explicit `fail_open`/`fail_closed` behavior, resource caps, and OS-matrix test plans.
+5. **Backward compatibility:** Protobuf schemas must pass `BACKWARD_TRANSITIVE`; REST changes must match [docs/openapi.yaml](docs/openapi.yaml).
+6. **Rule PRs:** Require `>= 2` positive, `>= 2` negative, and evasion test fixtures.
 
-## Pull Request Checklist
+## Review Priorities
 
-1. The change is scoped and explained clearly.
-2. Relevant docs are updated.
-3. New telemetry fields are justified and documented.
-4. Security-sensitive changes call out privilege, secrecy, or data-handling impact.
-5. Rule changes include positive and negative validation cases.
-6. Breaking changes are called out explicitly.
-
-## Review Standards
-
-Maintainers will prioritize:
-
-1. correctness
-2. operator impact
-3. detection quality
-4. performance
-5. security and privacy boundaries
-6. long-term maintainability
-
-## Early-Stage Project Note
-
-ZeroTrace is pre-implementation today. In the early phase, design and documentation contributions are as valuable as code contributions because they help lock the right architecture before the collector and rule engine harden.
+Correctness → Security & Privacy Boundaries → Tenant Isolation → Performance & Fail-Open Safety → Detection Quality → Maintainability.
